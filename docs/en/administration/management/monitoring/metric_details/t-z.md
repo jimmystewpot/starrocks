@@ -285,4 +285,39 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Description: Number of cumulative compaction tasks waiting for execution.
 
+## `warehouse_query_queue_max_slots`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`
+- Description: Shared-data multi-warehouse only. Maximum number of slots configured for the warehouse's query queue (exported under `starrocks_fe_warehouse_query_queue_max_slots`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Returns `0` when Query Queue V2 (`enable_query_queue_v2`) is disabled or slot capacity has not been initialized yet.
+
+## `warehouse_query_queue_oldest_pending_wait_sec`
+
+- Unit: Seconds
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`
+- Description: Shared-data multi-warehouse only. Wait time in seconds of the oldest pending query in the warehouse's query queue (exported under `starrocks_fe_warehouse_query_queue_oldest_pending_wait_sec`), or `0.0` when no query is waiting. Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Non-Leader FEs report `0.0` because query queue admission runs on the Leader FE.
+
+## `warehouse_query_queue_pending`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`
+- Description: Shared-data multi-warehouse only. Current number of pending queries waiting in the warehouse's query queue (exported under `starrocks_fe_warehouse_query_queue_pending`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Non-Leader FEs report `0` because query queue admission runs on the Leader FE.
+
+## `warehouse_query_queue_remain_slots`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`
+- Description: Shared-data multi-warehouse only. Remaining available slots in the warehouse's query queue (exported under `starrocks_fe_warehouse_query_queue_remain_slots`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Returns `0` when Query Queue V2 (`enable_query_queue_v2`) is disabled, slot capacity is not initialized, or all slots are allocated.
+
+## `warehouse_query_queue_running`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`
+- Description: Shared-data multi-warehouse only. Current number of running queries holding allocated slots in the warehouse's query queue (exported under `starrocks_fe_warehouse_query_queue_running`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Non-Leader FEs report `0` because query queue admission runs on the Leader FE.
+
 ## `writable_blocks_total (Deprecated)`

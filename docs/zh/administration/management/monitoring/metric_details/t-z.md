@@ -285,4 +285,39 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：等待执行的累积压缩任务数量。
 
+## `warehouse_query_queue_max_slots`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 Warehouse 查询队列的最大槽位（Slot）数（导出指标名为 `starrocks_fe_warehouse_query_queue_max_slots`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。当 Query Queue V2（`enable_query_queue_v2`）未启用或槽位容量尚未初始化时，返回 `0`。
+
+## `warehouse_query_queue_oldest_pending_wait_sec`
+
+- 单位：秒
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 Warehouse 查询队列中等待时间最长的排队查询已等待的时长（秒，导出指标名为 `starrocks_fe_warehouse_query_queue_oldest_pending_wait_sec`）；若当前没有排队查询，则返回 `0.0`。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。由于查询队列调度在 Leader FE 上执行，非 Leader FE 上报 `0.0`。
+
+## `warehouse_query_queue_pending`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`
+- 描述：仅适用于存算分离多 Warehouse 模式。当前在该 Warehouse 查询队列中排队等待的查询数量（导出指标名为 `starrocks_fe_warehouse_query_queue_pending`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。由于查询队列调度在 Leader FE 上执行，非 Leader FE 上报 `0`。
+
+## `warehouse_query_queue_remain_slots`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 Warehouse 查询队列中当前剩余可用的槽位（Slot）数（导出指标名为 `starrocks_fe_warehouse_query_queue_remain_slots`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。当 Query Queue V2（`enable_query_queue_v2`）未启用、槽位容量未初始化或全部槽位已分配时，返回 `0`。
+
+## `warehouse_query_queue_running`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`
+- 描述：仅适用于存算分离多 Warehouse 模式。当前在该 Warehouse 查询队列中持有已分配槽位并正在运行的查询数量（导出指标名为 `starrocks_fe_warehouse_query_queue_running`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。由于查询队列调度在 Leader FE 上执行，非 Leader FE 上报 `0`。
+
 ## `writable_blocks_total (Deprecated)`
