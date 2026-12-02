@@ -20,14 +20,12 @@ import com.starrocks.persist.gson.RuntimeTypeAdapterFactory;
 import com.starrocks.persist.gson.internal.RuntimeTypeAdapterTypes;
 import com.starrocks.warehouse.Warehouse;
 
-import java.util.concurrent.atomic.AtomicBoolean;
-
 /**
  * {@link DefaultGsonBuilderFactory} extension that registers {@link ManagedWarehouse}
  * as a polymorphic {@link Warehouse} subtype for image and EditLog serialization.
  */
 public class MultiWarehouseGsonBuilderFactory extends DefaultGsonBuilderFactory {
-    private static final AtomicBoolean REGISTERED = new AtomicBoolean(false);
+    private static volatile boolean registered = false;
 
     @Override
     public GsonBuilder create() {
@@ -36,16 +34,22 @@ public class MultiWarehouseGsonBuilderFactory extends DefaultGsonBuilderFactory 
     }
 
     private static void registerSubtypes() {
-        if (REGISTERED.compareAndSet(false, true)) {
+        if (registered) {
+            return;
+        }
+        synchronized (MultiWarehouseGsonBuilderFactory.class) {
+            if (registered) {
+                return;
+            }
             @SuppressWarnings("unchecked")
             RuntimeTypeAdapterFactory<Warehouse> warehouseFactory =
                     (RuntimeTypeAdapterFactory<Warehouse>) RuntimeTypeAdapterTypes
                             .CLAZZ_TO_RUNTIME_TYPE_ADAPTOR_FACTORIES.get(Warehouse.class);
             if (warehouseFactory == null) {
-                REGISTERED.set(false);
                 throw new IllegalStateException("Missing RuntimeTypeAdapterFactory for Warehouse");
             }
             warehouseFactory.registerSubtype(ManagedWarehouse.class, "ManagedWarehouse");
+            registered = true;
         }
     }
 }

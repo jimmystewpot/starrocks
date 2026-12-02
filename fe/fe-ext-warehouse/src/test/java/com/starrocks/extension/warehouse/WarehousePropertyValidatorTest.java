@@ -192,11 +192,20 @@ public class WarehousePropertyValidatorTest {
 
         // Boundary values: 0 disables concurrency_limit, max_queued_queries, and mem_used_pct_limit; 1.0 is valid max pct
         Map<String, String> boundaries = WarehousePropertyValidator.validateCreateProperties(Map.of(
-                WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "0",
-                WarehousePropertyValidator.PROP_QQ_MAX_QUEUED_QUERIES, "0",
-                WarehousePropertyValidator.PROP_QQ_PENDING_TIMEOUT_SECOND, "1",
+                WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "+0",
+                WarehousePropertyValidator.PROP_QQ_MAX_QUEUED_QUERIES, "08",
+                WarehousePropertyValidator.PROP_QQ_PENDING_TIMEOUT_SECOND, "+1",
                 WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0"));
-        assertThat(boundaries).containsEntry(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0");
+        assertThat(boundaries)
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "0")
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_MAX_QUEUED_QUERIES, "8")
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_PENDING_TIMEOUT_SECOND, "1")
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0.0");
+
+        // Reject session.warehouse_name override
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateProperties(
+                Map.of("session.warehouse_name", "other")))
+                .isInstanceOf(DdlException.class);
 
         Map<String, String> maxPct = WarehousePropertyValidator.validateCreateProperties(Map.of(
                 WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "1.0"));

@@ -295,6 +295,10 @@ public class ManagedWarehouseTest {
             assertThat(whRow.get(13)).isEqualTo("Analytics");
 
             ManagedWarehouse suspended = wh.withState(WarehouseState.SUSPENDED, createTime + 1000L);
+            assertThat(suspended.withState(WarehouseState.SUSPENDED, createTime + 2000L)).isSameAs(suspended);
+            ManagedWarehouse keptComment = wh.withProperties(Map.of("size", "x4"), null, createTime + 3000L);
+            assertThat(keptComment.getComment()).isEqualTo("Analytics");
+
             List<String> suspendedRow = suspended.getWarehouseInfo();
             assertThat(suspendedRow.get(2)).isEqualTo("SUSPENDED");
             assertThat(suspendedRow.get(6)).isEqualTo("0");
