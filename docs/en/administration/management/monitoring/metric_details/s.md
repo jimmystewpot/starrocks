@@ -113,7 +113,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - Unit: Count
 - Type: Cumulative
-- Description: Shared-data only. Cumulative number of misplaced StarMgr workers removed by `StarMgrMetaSyncer` on the Leader FE during periodic metadata synchronization (exported under `starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total`). A worker in a StarMgr worker group is considered misplaced when a live FE backend or compute node with the same `host:starlet_port` belongs to a different worker group (for example, when a node IP is recycled across warehouses before stale worker metadata is cleaned). Removing the stale entry by worker ID allows the live node to re-register into its expected worker group on the next heartbeat. Registered and incremented only on the Leader FE.
+- Description: Shared-data only. Cumulative number of misplaced StarMgr workers removed by `StarMgrMetaSyncer` on the Leader FE during periodic metadata synchronization (exported under `starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total`). A worker in a StarMgr worker group is considered misplaced when a registered FE backend or compute node with the same `host:starlet_port` belongs to a different worker group (for example, when a node IP is recycled across warehouses before stale worker metadata is cleaned). Removing the stale entry by worker ID allows the node to re-register into its expected worker group on the next heartbeat. Registered and incremented only on the Leader FE.
 
 ## `starmgr_meta_sync_worker_group_deletion_total`
 

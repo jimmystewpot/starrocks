@@ -107,7 +107,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 単位: カウント
 - タイプ: 累積
-- 説明: 共有データモード専用。Leader FE 上の `StarMgrMetaSyncer` が定期的なメタデータ同期中に、誤配置された StarMgr ワーカーを削除した累計回数（`starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total` として公開）。StarMgr ワーカーグループ内のワーカーと同じ `host:starlet_port` を持つ生存中の FE Backend または Compute Node が別のワーカーグループに属している場合（たとえば古いワーカーメタデータが削除される前に Pod IP が別 Warehouse に再利用された場合）、そのワーカーは誤配置とみなされ、ワーカー ID 指定で削除されます。これにより、生存中のノードは次のハートビートで正しいワーカーグループへ再登録できます。Leader FE 上でのみ登録およびインクリメントされます。
+- 説明: 共有データモード専用。Leader FE 上の `StarMgrMetaSyncer` が定期的なメタデータ同期中に、誤配置された StarMgr ワーカーを削除した累計回数（`starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total` として公開）。StarMgr ワーカーグループ内のワーカーと同じ `host:starlet_port` を持つ登録済みの FE Backend または Compute Node が別のワーカーグループに属している場合（たとえば古いワーカーメタデータが削除される前に Pod IP が別 Warehouse に再利用された場合）、そのワーカーは誤配置とみなされ、ワーカー ID 指定で削除されます。これにより、そのノードは次のハートビートで正しいワーカーグループへ再登録できます。Leader FE 上でのみ登録およびインクリメントされます。
 
 ## `starmgr_meta_sync_worker_group_deletion_total`
 

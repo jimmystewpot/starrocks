@@ -133,7 +133,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 单位：计数
 - 类型：累积
-- 描述：仅存算分离模式。Leader FE 上的 `StarMgrMetaSyncer` 在周期性元数据同步期间移除错位 StarMgr Worker 的累计次数（导出指标名为 `starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total`）。当 StarMgr Worker Group 中的某个 Worker 与 FE 中具有相同 `host:starlet_port` 的存活 Backend 或 Compute Node 属于不同的 Worker Group 时（例如，在旧 Worker 元数据被清理前，Pod IP 被跨 Warehouse 复用），该 Worker 会被判定为错位并按 Worker ID 移除，从而使存活节点能在下一次心跳时干净地重新注册到预期 Worker Group 中。仅在 Leader FE 上注册并递增。
+- 描述：仅存算分离模式。Leader FE 上的 `StarMgrMetaSyncer` 在周期性元数据同步期间移除错位 StarMgr Worker 的累计次数（导出指标名为 `starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total`）。当 StarMgr Worker Group 中的某个 Worker 与 FE 中已注册且具有相同 `host:starlet_port` 的 Backend 或 Compute Node 属于不同的 Worker Group 时（例如，在旧 Worker 元数据被清理前，Pod IP 被跨 Warehouse 复用），该 Worker 会被判定为错位并按 Worker ID 移除，从而使该节点能在下一次心跳时干净地重新注册到预期 Worker Group 中。仅在 Leader FE 上注册并递增。
 
 ## `starmgr_meta_sync_worker_group_deletion_total`
 

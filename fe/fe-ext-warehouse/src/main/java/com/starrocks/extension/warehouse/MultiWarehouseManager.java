@@ -656,16 +656,13 @@ public class MultiWarehouseManager extends WarehouseManager {
     }
 
     private String normalizeFallbackPolicy(String rawPolicy) {
-        if (Strings.isNullOrEmpty(rawPolicy)) {
-            return POLICY_PREFER_CONFIGURED;
-        }
-        String normalized = rawPolicy.trim().toUpperCase(Locale.ROOT);
+        String normalized = rawPolicy == null ? "" : rawPolicy.trim().toUpperCase(Locale.ROOT);
         if (POLICY_PIN_DEFAULT.equals(normalized)
                 || POLICY_PREFER_CONFIGURED.equals(normalized)
                 || POLICY_STRICT.equals(normalized)) {
             return normalized;
         }
-        logBackgroundWarnRateLimited("Unknown warehouse_background_fallback_policy '{}'; using {}",
+        logBackgroundWarnRateLimited("Unknown or empty warehouse_background_fallback_policy '{}'; using {}",
                 rawPolicy, POLICY_PREFER_CONFIGURED);
         return POLICY_PREFER_CONFIGURED;
     }
@@ -900,7 +897,7 @@ public class MultiWarehouseManager extends WarehouseManager {
         if (status.getState() != null && status.getState().isFinishState()) {
             return 0L;
         }
-        String runWarehouse = status.getWarehouseName();
+        String runWarehouse = getPropertyIgnoreCase(status.getProperties(), PropertyAnalyzer.PROPERTIES_WAREHOUSE);
         if (Strings.isNullOrEmpty(runWarehouse) && run.getTask() != null) {
             if (!taskReferencesWarehouse(run.getTask(), warehouseName)) {
                 return 0L;
