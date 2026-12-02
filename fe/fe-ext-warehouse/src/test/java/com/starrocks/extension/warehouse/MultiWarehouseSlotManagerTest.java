@@ -44,6 +44,7 @@ import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
+import com.starrocks.warehouse.DefaultWarehouse;
 import com.starrocks.warehouse.Warehouse;
 import mockit.Mock;
 import mockit.MockUp;
@@ -785,6 +786,81 @@ public class MultiWarehouseSlotManagerTest {
         assertThat(tracker.getMaxRequiredSlots()).isEmpty();
         assertThat(tracker.getSumRequiredSlots()).isEmpty();
         assertThat(tracker.getEarliestQueryWaitTimeSecond()).isEqualTo(0.0);
+    }
+
+    @Test
+    public void testV2CategoryMetricsIsolatedAcrossWarehouses() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        DefaultWarehouse defaultWh = new DefaultWarehouse(
+                WarehouseManager.DEFAULT_WAREHOUSE_ID, WarehouseManager.DEFAULT_WAREHOUSE_NAME);
+        ManagedWarehouse whA = createRunningWarehouse(101L, "wh_a", 1001L, Map.of(
+                WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "1"));
+        ManagedWarehouse whB = createRunningWarehouse(202L, "wh_b", 2002L, Map.of(
+                WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "1"));
+
+        BackendResourceStat.getInstance().setNumCoresOfBe(WarehouseManager.DEFAULT_WAREHOUSE_ID, 1L, 8);
+        BackendResourceStat.getInstance().setNumCoresOfBe(101L, 11L, 8);
+        BackendResourceStat.getInstance().setNumCoresOfBe(202L, 21L, 64);
+
+        TestEnv env = setupTestEnv(List.of(defaultWh, whA, whB), List.of(), Map.of());
+        ResourceUsageMonitor monitor = new ResourceUsageMonitor();
+        MultiWarehouseSlotManager manager = track(new MultiWarehouseSlotManager(monitor));
+        env.setSlotManager(manager);
+        manager.doStart();
+
+        // Warm default_warehouse so baseline category min_slots gauge is initialized.
+        LogicalSlot defaultSlot = createSlot(WarehouseManager.DEFAULT_WAREHOUSE_ID, 2, 300_000L);
+        manager.requireSlotAsync(defaultSlot);
+        awaitUntil(() -> env.rpcRequests.containsKey(defaultSlot.getSlotId()));
+        manager.releaseSlotAsync(WarehouseManager.DEFAULT_WAREHOUSE_ID, defaultSlot.getSlotId());
+        awaitUntil(() -> manager.getSlotTracker(WarehouseManager.DEFAULT_WAREHOUSE_ID).getCurrentCurrency() == 0);
+
+        int defaultCategory7MinSlots = MetricRepo.GAUGE_QUERY_QUEUE_CATEGORY_SLOT_MIN_SLOTS.getMetric("7").getValue();
+        long[] pendingBaseline = new long[8];
+        for (int i = 0; i < 8; i++) {
+            pendingBaseline[i] = MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING
+                    .getMetric(String.valueOf(i)).getValue();
+        }
+
+        // Queue a pending 4-slot query in whA.
+        LogicalSlot runA = createSlot(101L, 2, 300_000L);
+        LogicalSlot pendingA = createSlot(101L, 4, 300_000L);
+        manager.requireSlotAsync(runA);
+        awaitUntil(() -> env.rpcRequests.containsKey(runA.getSlotId()));
+        manager.requireSlotAsync(pendingA);
+        awaitUntil(() -> manager.getSlotTracker(101L).getQueuePendingLength() == 1);
+
+        long pendingDeltaBeforeB = totalCategoryPending(pendingBaseline);
+        assertThat(pendingDeltaBeforeB).isEqualTo(4L);
+
+        // First query in whB initializes whB's WeightedRoundRobinQueue (64 cores).
+        // It must NOT reset whA's pending counter or overwrite default_warehouse's min_slots gauge.
+        LogicalSlot runB = createSlot(202L, 2, 300_000L);
+        manager.requireSlotAsync(runB);
+        awaitUntil(() -> env.rpcRequests.containsKey(runB.getSlotId()));
+
+        assertThat(totalCategoryPending(pendingBaseline)).isEqualTo(4L);
+        assertThat(MetricRepo.GAUGE_QUERY_QUEUE_CATEGORY_SLOT_MIN_SLOTS.getMetric("7").getValue())
+                .isEqualTo(defaultCategory7MinSlots);
+
+        // Cancelling whA's pending query must restore category pending counts cleanly (never negative).
+        manager.onSuspendWarehouse(whA);
+        awaitUntil(() -> manager.getSlotTracker(101L).getQueuePendingLength() == 0);
+        for (int i = 0; i < 8; i++) {
+            long val = MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING
+                    .getMetric(String.valueOf(i)).getValue();
+            assertThat(val).isEqualTo(pendingBaseline[i]);
+            assertThat(val).isGreaterThanOrEqualTo(0L);
+        }
+    }
+
+    private static long totalCategoryPending(long[] baseline) {
+        long delta = 0L;
+        for (int i = 0; i < 8; i++) {
+            delta += MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING
+                    .getMetric(String.valueOf(i)).getValue() - baseline[i];
+        }
+        return delta;
     }
 
     @SuppressWarnings("unchecked")
