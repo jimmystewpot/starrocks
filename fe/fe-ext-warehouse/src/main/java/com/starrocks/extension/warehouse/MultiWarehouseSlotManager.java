@@ -105,7 +105,11 @@ public class MultiWarehouseSlotManager extends BaseSlotManager implements Extend
         }
         Warehouse warehouse = lookupWarehouseAllowNull(warehouseId);
         if (warehouse != null) {
-            return trackers.computeIfAbsent(warehouseId, id -> createTracker(warehouse));
+            WarehouseSlotTracker created = trackers.computeIfAbsent(warehouseId,
+                    id -> droppedWarehouseIds.contains(id) ? null : createTracker(warehouse));
+            if (created != null) {
+                return created;
+            }
         }
         return new RejectingSlotTracker(resourceUsageMonitor, warehouseId);
     }
@@ -307,14 +311,15 @@ public class MultiWarehouseSlotManager extends BaseSlotManager implements Extend
             String errMsg = ErrorCode.ERR_UNKNOWN_WAREHOUSE.formatErrorMsg(
                     String.format("id: %d", warehouseId));
             cancelPendingSlots(tracker, errMsg);
+            for (LogicalSlot allocated : tracker.copyAllocatedSlotsOnWorker()) {
+                handleReleaseSlotTask(allocated);
+            }
         }
         clearHeldByMemoryGate(warehouseId);
         // Mark dropped before removing from trackers so concurrent lookups never lazily re-create a tracker,
-        // while keeping tracker present above so handleReleaseSlotTask cleans up requestFeNameToSlots.
+        // while keeping tracker present above so handleReleaseSlotTask cleans up requestFeNameToSlots and metrics.
         droppedWarehouseIds.add(warehouseId);
-        if (tracker != null) {
-            trackers.remove(warehouseId, tracker);
-        }
+        trackers.remove(warehouseId);
     }
 
     private void cancelPendingSlots(WarehouseSlotTracker tracker, String errorMessage) {
