@@ -171,6 +171,7 @@ public class MultiWarehouseSlotManagerTest {
         // Now allow GlobalStateMgr.getCurrentState() and verify checkpoint thread skips listener registration.
         GlobalStateMgr mockGsm = Mockito.mock(GlobalStateMgr.class);
         Mockito.when(mockGsm.getWarehouseMgr()).thenReturn(mockWarehouseMgr);
+        Mockito.when(mockGsm.getSlotManager()).thenReturn(manager);
         new MockUp<GlobalStateMgr>() {
             @Mock
             public GlobalStateMgr getCurrentState() {
@@ -574,7 +575,15 @@ public class MultiWarehouseSlotManagerTest {
         Mockito.verify(manager, Mockito.atLeastOnce()).clearHeldByMemoryGate(101L);
         assertThat(manager.getWarehouseIdToSlotTracker()).doesNotContainKey(101L);
         assertThat(manager.getSlotTracker(101L)).isInstanceOf(RejectingSlotTracker.class);
-        assertThat(getRequestFeSlotsFromBase(manager, FE_NAME)).doesNotContain(pending);
+        assertThat(getRequestFeSlotsFromBase(manager, FE_NAME))
+                .doesNotContain(pending)
+                .doesNotContain(running)
+                .isEmpty();
+
+        // A late releaseSlotAsync after drop must remain a safe no-op.
+        manager.releaseSlotAsync(running.getWarehouseId(), running.getSlotId());
+        awaitUntil(() -> manager.getSlots().isEmpty());
+        assertThat(getRequestFeSlotsFromBase(manager, FE_NAME)).isEmpty();
     }
 
     @Test

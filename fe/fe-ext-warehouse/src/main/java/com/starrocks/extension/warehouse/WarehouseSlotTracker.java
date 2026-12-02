@@ -136,6 +136,10 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
         return new ArrayList<>(pendingSlots.values());
     }
 
+    List<LogicalSlot> copyAllocatedSlotsOnWorker() {
+        return new ArrayList<>(allocatedSlots.values());
+    }
+
     void refreshStrategyOptionsOnWorker() {
         if (slotSelectionStrategy instanceof SlotSelectionStrategyV2 v2Strategy) {
             v2Strategy.updateOptionsPeriodically();
