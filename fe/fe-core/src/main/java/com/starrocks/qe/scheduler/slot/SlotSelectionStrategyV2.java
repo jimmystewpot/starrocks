@@ -19,8 +19,8 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.Maps;
-import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.thrift.TUniqueId;
 import org.apache.commons.compress.utils.Lists;
@@ -211,25 +211,54 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         if (!newOpts.equals(opts)) {
             opts = newOpts;
 
+            boolean emitCategoryGaugesAndState = (warehouseId == WarehouseManager.DEFAULT_WAREHOUSE_ID);
+            if (requiringQueue instanceof WeightedRoundRobinQueue oldWrr) {
+                oldWrr.resetStateMetrics();
+            }
+
             // Change the schedule algorithm, move pending slots to new queue
             SlotScheduleAlgorithm newQueue = null;
             if (opts.getPolicy().equals(QueryQueueOptions.SchedulePolicy.SWRR)) {
-                newQueue = new WeightedRoundRobinQueue(opts.v2().getTotalSlots(), opts.v2().getNumWorkers());
+                newQueue = new WeightedRoundRobinQueue(
+                        opts.v2().getTotalSlots(), opts.v2().getNumWorkers(), emitCategoryGaugesAndState);
             } else if (opts.getPolicy().equals(QueryQueueOptions.SchedulePolicy.SJF)) {
                 newQueue = new ShortJobFirstAlgo();
             } else {
                 Preconditions.checkState(false, "unknown schedule policy: " + opts.getPolicy());
             }
+
+            Map<TUniqueId, Integer> oldPendingSubQueues = Maps.newHashMap();
             if (requiringQueue != null) {
                 while (!requiringQueue.isEmpty()) {
-                    newQueue.add(requiringQueue.poll());
+                    SlotContext slotContext = requiringQueue.poll();
+                    oldPendingSubQueues.putIfAbsent(slotContext.getSlotId(), slotContext.getSubQueueIndex());
+                    newQueue.add(slotContext);
                 }
             }
             requiringQueue = newQueue;
 
             slotContexts.values().stream()
                     .filter(slotContext -> slotContext.getSlot().getState() == LogicalSlot.State.REQUIRING)
-                    .forEach(slotContext -> requiringQueue.add(slotContext));
+                    .forEach(slotContext -> {
+                        oldPendingSubQueues.putIfAbsent(slotContext.getSlotId(), slotContext.getSubQueueIndex());
+                        requiringQueue.add(slotContext);
+                    });
+
+            for (Map.Entry<TUniqueId, Integer> entry : oldPendingSubQueues.entrySet()) {
+                SlotContext slotContext = slotContexts.get(entry.getKey());
+                if (slotContext == null) {
+                    continue;
+                }
+                int oldIdx = entry.getValue();
+                int newIdx = slotContext.getSubQueueIndex();
+                if (oldIdx != newIdx) {
+                    long physicalSlots = slotContext.getSlot().getNumPhysicalSlots();
+                    MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING.getMetric(String.valueOf(oldIdx))
+                            .increase(-physicalSlots);
+                    MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING.getMetric(String.valueOf(newIdx))
+                            .increase(physicalSlots);
+                }
+            }
 
             LOG.info("updated SlotSelectionStrategy to {}", newOpts.toString());
         }
@@ -311,6 +340,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
 
         private final int lastSubQueueLog2Bound;
         private final int numWorkers;
+        private final boolean emitCategoryGaugesAndState;
 
         private final SlotSubQueue[] subQueues;
         private int size = 0;
@@ -319,7 +349,12 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         private SlotContext nextSlotToPeak = null;
 
         public WeightedRoundRobinQueue(int totalSlots, int numWorkers) {
+            this(totalSlots, numWorkers, true);
+        }
+
+        public WeightedRoundRobinQueue(int totalSlots, int numWorkers, boolean emitCategoryGaugesAndState) {
             this.numWorkers = numWorkers;
+            this.emitCategoryGaugesAndState = emitCategoryGaugesAndState;
 
             final int numSlotsPerWorker = totalSlots / numWorkers;
             this.lastSubQueueLog2Bound = Utils.log2(numSlotsPerWorker);
@@ -332,19 +367,28 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
                 subQueues[i] = new SlotSubQueue(i, curWeight);
                 totalWeight += curWeight;
 
-                String category = String.valueOf(i);
-                LongCounterMetric m = MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING.getMetric(category);
-                m.increase(-m.getValue());  // Reset.
-                m = MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_STATE.getMetric(category);
-                m.increase(-m.getValue());  // Reset.
-                MetricRepo.GAUGE_QUERY_QUEUE_CATEGORY_WEIGHT.getMetric(category).setValue(curWeight);
-                MetricRepo.GAUGE_QUERY_QUEUE_CATEGORY_SLOT_MIN_SLOTS.getMetric(category)
-                        .setValue(curMinSlots * numWorkers);
+                if (emitCategoryGaugesAndState) {
+                    String category = String.valueOf(i);
+                    MetricRepo.GAUGE_QUERY_QUEUE_CATEGORY_WEIGHT.getMetric(category).setValue(curWeight);
+                    MetricRepo.GAUGE_QUERY_QUEUE_CATEGORY_SLOT_MIN_SLOTS.getMetric(category)
+                            .setValue(curMinSlots * numWorkers);
+                }
 
                 curWeight = (curWeight >>> 1) + (curWeight << 1); // curWeight*=2.5
                 curMinSlots = curMinSlots >>> 1;
             }
             this.totalWeight = totalWeight;
+        }
+
+        void resetStateMetrics() {
+            if (!emitCategoryGaugesAndState) {
+                return;
+            }
+            for (SlotSubQueue subQueue : subQueues) {
+                if (subQueue.state != 0) {
+                    subQueue.incrState(-subQueue.state);
+                }
+            }
         }
 
         public int size() {
@@ -548,8 +592,10 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
 
             public void incrState(int incr) {
                 this.state += incr;
-                MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_STATE.getMetric(String.valueOf(queueIndex))
-                        .increase((long) incr);
+                if (emitCategoryGaugesAndState) {
+                    MetricRepo.COUNTER_QUERY_QUEUE_CATEGORY_SLOT_STATE.getMetric(String.valueOf(queueIndex))
+                            .increase((long) incr);
+                }
             }
 
             public boolean isEmpty() {
