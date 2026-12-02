@@ -724,6 +724,69 @@ public class MultiWarehouseSlotManagerTest {
         assertThat(readerError.get()).isNull();
     }
 
+    @Test
+    public void testIncrementalPendingAggregatesRemainExactAcrossMutationsAndBulkDrain() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        ManagedWarehouse whA = createRunningWarehouse(101L, "wh_a", 1001L, Map.of(
+                WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "1",
+                WarehousePropertyValidator.PROP_QQ_MAX_QUEUED_QUERIES, "2000"));
+        BackendResourceStat.getInstance().setNumCoresOfBe(101L, 11L, 8);
+
+        TestEnv env = setupTestEnv(List.of(whA), List.of(), Map.of());
+        ResourceUsageMonitor monitor = new ResourceUsageMonitor();
+        MultiWarehouseSlotManager manager = track(new MultiWarehouseSlotManager(monitor));
+        env.setSlotManager(manager);
+        manager.doStart();
+
+        // Occupy the sole running slot so subsequent slots remain pending.
+        LogicalSlot running = createSlot(101L, 1, 300_000L);
+        manager.requireSlotAsync(running);
+        awaitUntil(() -> env.rpcRequests.containsKey(running.getSlotId()));
+
+        LogicalSlot p1 = createSlot(101L, 2, 300_000L);
+        LogicalSlot p2 = createSlot(101L, 5, 300_000L);
+        LogicalSlot p3 = createSlot(101L, 5, 300_000L);
+        LogicalSlot p4 = createSlot(101L, 3, 300_000L);
+        manager.requireSlotAsync(p1);
+        manager.requireSlotAsync(p2);
+        manager.requireSlotAsync(p3);
+        manager.requireSlotAsync(p4);
+        // Duplicate requireSlotAsync for an already-pending slot must not double-count aggregates.
+        manager.requireSlotAsync(p2);
+
+        BaseSlotTracker tracker = manager.getSlotTracker(101L);
+        awaitUntil(() -> tracker.getQueuePendingLength() == 4);
+        assertThat(tracker.getMaxRequiredSlots()).contains(5);
+        assertThat(tracker.getSumRequiredSlots()).contains(15);
+        assertThat(tracker.getEarliestQueryWaitTimeSecond()).isGreaterThanOrEqualTo(0.0);
+
+        // Removing one of two max-size (5) slots keeps max at 5 and updates sum to 10.
+        manager.releaseSlotAsync(101L, p2.getSlotId());
+        awaitUntil(() -> tracker.getQueuePendingLength() == 3);
+        assertThat(tracker.getMaxRequiredSlots()).contains(5);
+        assertThat(tracker.getSumRequiredSlots()).contains(10);
+
+        // Removing the second max-size (5) slot lowers max to 3 and updates sum to 5.
+        manager.releaseSlotAsync(101L, p3.getSlotId());
+        awaitUntil(() -> tracker.getQueuePendingLength() == 2);
+        assertThat(tracker.getMaxRequiredSlots()).contains(3);
+        assertThat(tracker.getSumRequiredSlots()).contains(5);
+
+        // Enqueue a bulk backlog and drain via SUSPEND without quadratic RequestWorker stalls.
+        for (int i = 0; i < 500; i++) {
+            manager.requireSlotAsync(createSlot(101L, (i % 4) + 1, 300_000L));
+        }
+        awaitUntil(() -> tracker.getQueuePendingLength() == 502);
+        assertThat(tracker.getMaxRequiredSlots()).contains(4);
+        assertThat(tracker.getSumRequiredSlots()).contains(5 + 500 * 5 / 2);
+
+        manager.onSuspendWarehouse(whA);
+        awaitUntil(() -> tracker.getQueuePendingLength() == 0);
+        assertThat(tracker.getMaxRequiredSlots()).isEmpty();
+        assertThat(tracker.getSumRequiredSlots()).isEmpty();
+        assertThat(tracker.getEarliestQueryWaitTimeSecond()).isEqualTo(0.0);
+    }
+
     @SuppressWarnings("unchecked")
     private static List<LogicalSlot> getRequestFeSlotsFromBase(BaseSlotManager manager, String feName)
             throws Exception {
