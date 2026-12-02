@@ -112,7 +112,13 @@ public class MultiWarehouseComputeResourceProviderTest {
     }
 
     private ComputeNode newComputeNode(long id, String host, boolean alive) {
+        return newComputeNode(id, host, alive, WH_ID, WG_ID);
+    }
+
+    private ComputeNode newComputeNode(long id, String host, boolean alive, long warehouseId, long workerGroupId) {
         ComputeNode node = new ComputeNode(id, host, 9050);
+        node.setWarehouseId(warehouseId);
+        node.setWorkerGroupId(workerGroupId);
         node.setAlive(alive);
         return node;
     }
@@ -336,5 +342,36 @@ public class MultiWarehouseComputeResourceProviderTest {
         provider.clearCache();
         secondProvider.getAllComputeNodeIds(cr);
         Mockito.verify(starOSAgent, Mockito.times(2)).getWorkersByWorkerGroup(WG_ID);
+    }
+
+    @Test
+    public void testFiltersRecycledIpNodeOwnedByDifferentWarehouseOrWorkerGroup() throws StarRocksException {
+        ManagedWarehouse whOld = createWarehouse(WH_ID, "wh_old", CN_GROUP_ID, WG_ID, WarehouseState.RUNNING);
+        warehouseManager.addWarehouse(whOld);
+
+        // Node 201 belongs to a different warehouse (simulating Pod IP recycled into another warehouse)
+        ComputeNode otherWhNode = newComputeNode(201L, "10.0.0.50", true, WH_ID + 1, WG_ID + 1);
+        // Node 202 has matching warehouseId but mismatched workerGroupId
+        ComputeNode otherWgNode = newComputeNode(202L, "10.0.0.51", true, WH_ID, WG_ID + 2);
+        // Node 203 genuinely belongs to whOld / WG_ID
+        ComputeNode ownedNode = newComputeNode(203L, "10.0.0.52", true, WH_ID, WG_ID);
+
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(WG_ID)).thenReturn(List.of(201L, 202L));
+        Mockito.when(systemInfoService.getBackendOrComputeNode(201L)).thenReturn(otherWhNode);
+        Mockito.when(systemInfoService.getBackendOrComputeNode(202L)).thenReturn(otherWgNode);
+        Mockito.when(systemInfoService.getBackendOrComputeNode(203L)).thenReturn(ownedNode);
+
+        ComputeResource cr = WarehouseComputeResource.of(WH_ID);
+        assertThat(provider.getAllComputeNodeIds(cr)).isEmpty();
+        assertThat(provider.getAliveComputeNodes(cr)).isEmpty();
+        assertThat(provider.isResourceAvailable(cr)).isFalse();
+        assertThat(provider.acquireComputeResource(whOld, CRAcquireContext.of(WH_ID))).isEmpty();
+
+        // Once an owned node exists alongside mismatched ones, only the owned node is returned
+        provider.invalidateWorkerGroupCache(WG_ID);
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(WG_ID)).thenReturn(List.of(201L, 202L, 203L));
+        assertThat(provider.getAllComputeNodeIds(cr)).containsExactly(203L);
+        assertThat(provider.getAliveComputeNodes(cr)).containsExactly(ownedNode);
+        assertThat(provider.isResourceAvailable(cr)).isTrue();
     }
 }

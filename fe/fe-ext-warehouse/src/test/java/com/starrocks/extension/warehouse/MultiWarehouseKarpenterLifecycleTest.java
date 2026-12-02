@@ -44,6 +44,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.system.HistoricalNodeMgr;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -349,6 +350,13 @@ public class MultiWarehouseKarpenterLifecycleTest {
         // Initial heartbeat hits ALREADY_EXIST and adopts stale workerId in workerToId
         starOSAgent.addWorker(recycledCn.getId(), "10.0.9.9:9070", wgB);
         assertThat(starOSAgent.getWorkerIdByNodeId(recycledCn.getId())).isEqualTo(staleWorkerId);
+
+        // Even BEFORE StarMgrMetaSyncer cleans up the stale worker in wgSpot,
+        // MultiWarehouseComputeResourceProvider must filter out recycledCn because it belongs to wh_b (wgB).
+        provider.invalidateWorkerGroupCache(wgSpot);
+        assertThat(manager.getAllComputeNodeIds(whSpot.getId())).isEmpty();
+        assertThat(provider.getAliveComputeNodes(WarehouseComputeResource.of(whSpot.getId()))).isEmpty();
+        assertThat(provider.isResourceAvailable(WarehouseComputeResource.of(whSpot.getId()))).isFalse();
 
         // StarMgrMetaSyncer detects misplaced worker (wgSpot != expected wgB) and removes it via removeWorkerById
         StarMgrMetaSyncer syncer = new StarMgrMetaSyncer();

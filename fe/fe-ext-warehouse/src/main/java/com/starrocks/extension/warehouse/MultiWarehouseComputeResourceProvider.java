@@ -128,56 +128,64 @@ public class MultiWarehouseComputeResourceProvider implements ComputeResourcePro
 
     @Override
     public List<Long> getAllComputeNodeIds(ComputeResource computeResource) {
-        if (computeResource == null) {
-            return new ArrayList<>();
-        }
-        long workerGroupId = computeResource.getWorkerGroupId();
-        List<Long> rawWorkerIds;
-        try {
-            rawWorkerIds = getRawWorkerIds(workerGroupId);
-        } catch (StarRocksException e) {
-            LOG.warn("Fail to get compute node ids from starMgr : {}", e.getMessage());
-            return new ArrayList<>();
-        }
-        if (rawWorkerIds.isEmpty()) {
-            return new ArrayList<>();
-        }
-        SystemInfoService systemInfoService = getSystemInfoService();
-        if (systemInfoService == null) {
-            return new ArrayList<>();
-        }
-        List<Long> validNodeIds = new ArrayList<>(rawWorkerIds.size());
-        for (Long id : rawWorkerIds) {
-            if (id != null && systemInfoService.getBackendOrComputeNode(id) != null) {
-                validNodeIds.add(id);
-            } else if (LOG.isDebugEnabled()) {
-                LOG.debug("Filtered out missing FE node {} from worker group {}", id, workerGroupId);
-            }
+        List<ComputeNode> ownedNodes = resolveOwnedComputeNodes(computeResource, false);
+        List<Long> validNodeIds = new ArrayList<>(ownedNodes.size());
+        for (ComputeNode node : ownedNodes) {
+            validNodeIds.add(node.getId());
         }
         return validNodeIds;
     }
 
     @Override
     public List<ComputeNode> getAliveComputeNodes(ComputeResource computeResource) {
-        List<Long> computeNodeIds = getAllComputeNodeIds(computeResource);
-        if (computeNodeIds == null || computeNodeIds.isEmpty()) {
+        return resolveOwnedComputeNodes(computeResource, true);
+    }
+
+    private List<ComputeNode> resolveOwnedComputeNodes(ComputeResource computeResource, boolean aliveOnly) {
+        if (computeResource == null) {
+            return Lists.newArrayList();
+        }
+        long warehouseId = computeResource.getWarehouseId();
+        long workerGroupId = computeResource.getWorkerGroupId();
+        List<Long> rawWorkerIds;
+        try {
+            rawWorkerIds = getRawWorkerIds(workerGroupId);
+        } catch (StarRocksException e) {
+            LOG.warn("Fail to get compute node ids from starMgr : {}", e.getMessage());
+            return Lists.newArrayList();
+        }
+        if (rawWorkerIds.isEmpty()) {
             return Lists.newArrayList();
         }
         SystemInfoService systemInfoService = getSystemInfoService();
         if (systemInfoService == null) {
             return Lists.newArrayList();
         }
-        List<ComputeNode> nodes = new ArrayList<>(computeNodeIds.size());
-        for (Long id : computeNodeIds) {
+        List<ComputeNode> ownedNodes = new ArrayList<>(rawWorkerIds.size());
+        for (Long id : rawWorkerIds) {
             if (id == null) {
                 continue;
             }
             ComputeNode node = systemInfoService.getBackendOrComputeNode(id);
-            if (node != null && node.isAlive()) {
-                nodes.add(node);
+            if (node == null
+                    || node.getWarehouseId() != warehouseId
+                    || node.getWorkerGroupId() != workerGroupId) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Filtered out missing or mismatched FE node {} (nodeWh={}, nodeWg={}) "
+                                    + "for warehouse {} worker group {}",
+                            id,
+                            node == null ? -1L : node.getWarehouseId(),
+                            node == null ? -1L : node.getWorkerGroupId(),
+                            warehouseId,
+                            workerGroupId);
+                }
+                continue;
+            }
+            if (!aliveOnly || node.isAlive()) {
+                ownedNodes.add(node);
             }
         }
-        return nodes;
+        return ownedNodes;
     }
 
     /**

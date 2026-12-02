@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeMap;
 
 /**
  * Per-warehouse {@link BaseSlotTracker} isolating slot queues, V1/V2 admission strategies,
@@ -54,6 +55,9 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
 
     // Accessed strictly on RequestWorker.
     private boolean suspended;
+    private int pendingRequiredSlotsSum = 0;
+    private final TreeMap<Integer, Integer> pendingPhysicalSlotCounts = new TreeMap<>();
+    private final TreeMap<Long, Integer> pendingStartTimeCounts = new TreeMap<>();
 
     public WarehouseSlotTracker(MultiWarehouseSlotManager slotManager,
                                 ResourceUsageMonitor resourceUsageMonitor,
@@ -233,8 +237,10 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
 
     @Override
     public boolean requireSlot(LogicalSlot slot) {
+        boolean existed = slots.containsKey(slot.getSlotId());
         boolean accepted = super.requireSlot(slot);
-        if (accepted) {
+        if (accepted && !existed && pendingSlots.containsKey(slot.getSlotId())) {
+            onPendingSlotAdded(slot);
             publishSnapshot();
         }
         return accepted;
@@ -242,14 +248,22 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
 
     @Override
     public void allocateSlot(LogicalSlot slot) {
+        LogicalSlot wasPending = pendingSlots.get(slot.getSlotId());
         super.allocateSlot(slot);
+        if (wasPending != null && !pendingSlots.containsKey(slot.getSlotId())) {
+            onPendingSlotRemoved(wasPending);
+        }
         publishSnapshot();
     }
 
     @Override
     protected LogicalSlot releaseSlotImpl(TUniqueId slotId) {
+        LogicalSlot wasPending = pendingSlots.get(slotId);
         LogicalSlot released = super.releaseSlotImpl(slotId);
         if (released != null) {
+            if (wasPending != null && !pendingSlots.containsKey(slotId)) {
+                onPendingSlotRemoved(wasPending);
+            }
             publishSnapshot();
         }
         return released;
@@ -272,31 +286,47 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
         return new ArrayList<>(super.getSlots());
     }
 
+    private void onPendingSlotAdded(LogicalSlot slot) {
+        int physicalSlots = slot.getNumPhysicalSlots();
+        pendingRequiredSlotsSum += physicalSlots;
+        pendingPhysicalSlotCounts.merge(physicalSlots, 1, Integer::sum);
+        pendingStartTimeCounts.merge(slot.getStartTimeMs(), 1, Integer::sum);
+    }
+
+    private void onPendingSlotRemoved(LogicalSlot slot) {
+        int physicalSlots = slot.getNumPhysicalSlots();
+        pendingRequiredSlotsSum -= physicalSlots;
+        decrementCount(pendingPhysicalSlotCounts, physicalSlots);
+        decrementCount(pendingStartTimeCounts, slot.getStartTimeMs());
+    }
+
+    private static <K> void decrementCount(TreeMap<K, Integer> counts, K key) {
+        Integer current = counts.get(key);
+        if (current == null) {
+            return;
+        }
+        if (current <= 1) {
+            counts.remove(key);
+        } else {
+            counts.put(key, current - 1);
+        }
+    }
+
     private void publishSnapshot() {
         long pendingLen = pendingSlots.size();
         int concurrency = allocatedSlots.size();
         int allocatedNum = numAllocatedSlots;
 
-        int maxReq = 0;
-        int sumReq = 0;
-        boolean hasPending = false;
-        long minPendingStartMs = Long.MAX_VALUE;
-        for (LogicalSlot slot : pendingSlots.values()) {
-            int physicalSlots = slot.getNumPhysicalSlots();
-            if (!hasPending || physicalSlots > maxReq) {
-                maxReq = physicalSlots;
-            }
-            sumReq += physicalSlots;
-            long startMs = slot.getStartTimeMs();
-            if (startMs < minPendingStartMs) {
-                minPendingStartMs = startMs;
-            }
-            hasPending = true;
-        }
-
-        Optional<Integer> maxRequiredOpt = hasPending ? Optional.of(maxReq) : Optional.empty();
-        Optional<Integer> sumRequiredOpt = hasPending ? Optional.of(sumReq) : Optional.empty();
-        long earliestStartMs = hasPending ? minPendingStartMs : -1L;
+        boolean hasPending = pendingLen > 0;
+        Optional<Integer> maxRequiredOpt = hasPending && !pendingPhysicalSlotCounts.isEmpty()
+                ? Optional.of(pendingPhysicalSlotCounts.lastKey())
+                : Optional.empty();
+        Optional<Integer> sumRequiredOpt = hasPending
+                ? Optional.of(pendingRequiredSlotsSum)
+                : Optional.empty();
+        long earliestStartMs = hasPending && !pendingStartTimeCounts.isEmpty()
+                ? pendingStartTimeCounts.firstKey()
+                : -1L;
 
         Optional<Integer> maxSlotsOpt = Optional.empty();
         if (slotSelectionStrategy instanceof SlotSelectionStrategyV2 v2Strategy) {
