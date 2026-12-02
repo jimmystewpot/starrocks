@@ -74,9 +74,11 @@ public final class WarehousePropertyValidator {
 
     /**
      * Validates properties supplied during {@code CREATE WAREHOUSE} and populates defaults.
+     * The {@link #PROP_COMMENT} key is accepted as valid and intentionally omitted from the
+     * returned map so callers pass it directly to {@link ManagedWarehouse#create}.
      *
      * @param props raw property map (may be null or empty)
-     * @return validated and normalized property map
+     * @return validated and normalized property map (excluding {@code comment})
      * @throws DdlException if any property key or value is invalid
      */
     public static Map<String, String> validateCreateProperties(Map<String, String> props) throws DdlException {
@@ -107,8 +109,7 @@ public final class WarehousePropertyValidator {
                     validateSessionVariable(variableMgr, varName, value);
                     putSessionVariableCaseInsensitive(result, key, value);
                 } else if (isQueryQueueProperty(key)) {
-                    validateQueryQueueProperty(key, value);
-                    result.put(key, value);
+                    result.put(key, validateQueryQueueProperty(key, value));
                 } else {
                     throw new DdlException("Unknown warehouse property '" + key
                             + "'. Allowed properties: " + ALLOWED_CREATE_KEYS);
@@ -124,11 +125,13 @@ public final class WarehousePropertyValidator {
     /**
      * Validates property updates supplied during {@code ALTER WAREHOUSE} and merges them onto
      * the existing properties. Empty string {@code ""} unsets {@code session.*} or
-     * {@code query_queue_*} overrides.
+     * {@code query_queue_*} overrides. The {@link #PROP_COMMENT} key is accepted as valid and
+     * intentionally omitted from the returned map so callers pass it directly to
+     * {@link ManagedWarehouse#withProperties}.
      *
      * @param current current warehouse properties (may be null)
      * @param updates update entries to apply (may be null or empty)
-     * @return merged validated properties
+     * @return merged validated properties (excluding {@code comment})
      * @throws DdlException if any updated property key is immutable, unknown, or has an invalid value
      */
     public static Map<String, String> validateAlterProperties(Map<String, String> current,
@@ -176,8 +179,7 @@ public final class WarehousePropertyValidator {
                 if (value.isEmpty()) {
                     merged.remove(key);
                 } else {
-                    validateQueryQueueProperty(key, value);
-                    merged.put(key, value);
+                    merged.put(key, validateQueryQueueProperty(key, value));
                 }
             } else {
                 throw new DdlException("Unknown or immutable warehouse property '" + key
@@ -292,7 +294,7 @@ public final class WarehousePropertyValidator {
                 || PROP_QQ_MEM_USED_PCT_LIMIT.equals(key);
     }
 
-    private static void validateQueryQueueProperty(String key, String value) throws DdlException {
+    private static String validateQueryQueueProperty(String key, String value) throws DdlException {
         if (!Config.enable_query_queue_v2) {
             LOG.warn("Warehouse property '{}' is set while Config.enable_query_queue_v2=false; "
                     + "per-warehouse query queue overrides are ignored under Query Queue V1", key);
@@ -302,11 +304,13 @@ public final class WarehousePropertyValidator {
             if (parsed < 0) {
                 throw new DdlException("Invalid " + key + " " + parsed + ": must be >= 0");
             }
+            return String.valueOf(parsed);
         } else if (PROP_QQ_PENDING_TIMEOUT_SECOND.equals(key)) {
             int parsed = parseInt(key, value);
             if (parsed <= 0) {
                 throw new DdlException("Invalid " + key + " " + parsed + ": must be > 0");
             }
+            return String.valueOf(parsed);
         } else if (PROP_QQ_MEM_USED_PCT_LIMIT.equals(key)) {
             double parsed;
             try {
@@ -318,6 +322,7 @@ public final class WarehousePropertyValidator {
                 throw new DdlException("Invalid " + key + " '" + value
                         + "': must be in (0.0, 1.0] or 0 to disable");
             }
+            return String.valueOf(parsed);
         } else {
             throw new DdlException("Unexpected query queue property: " + key);
         }
