@@ -4317,6 +4317,22 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "True to start warehouse idle checker")
     public static boolean warehouse_idle_check_enable = false;
 
+    @ConfField(mutable = false, comment = "Enable multi-warehouse support in shared-data mode via the warehouse extension.")
+    public static boolean enable_multi_warehouse = false;
+
+    @ConfField(mutable = true, comment = "Fallback policy for tableless background warehouse selection: "
+            + "PIN_DEFAULT, PREFER_CONFIGURED, or STRICT.")
+    public static String warehouse_background_fallback_policy = "PREFER_CONFIGURED";
+
+    @ConfField(mutable = true, comment = "Cleanup mode for orphan StarMgr worker groups: OFF, LOG, or DELETE.")
+    public static String warehouse_orphan_worker_group_cleanup_mode = "LOG";
+
+    @ConfField(mutable = true, comment = "Grace delay in seconds before acting on an orphan StarMgr worker group.")
+    public static long warehouse_orphan_worker_group_clean_delay_sec = 300L;
+
+    @ConfField(mutable = true, comment = "TTL in milliseconds for cached worker-group compute node IDs; <= 0 disables.")
+    public static long warehouse_compute_node_cache_ttl_ms = 1000L;
+
     // e.g. "tableId1;partitionId2"
     // both table id and partition id are supported
     @ConfField(mutable = true, comment = "disable table or partition compaction, format:'id1;id2'",

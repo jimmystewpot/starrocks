@@ -27,10 +27,16 @@ import com.starrocks.common.Status;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TStatisticData;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.Warehouse;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -160,5 +166,52 @@ public class StatisticExecutorTest extends PlanTestBase {
         Assertions.assertNotNull(result);
         Assertions.assertTrue(result.second.ok(), "expected dict_merge query on a special-char column to " +
                 "parse and execute successfully, got status: " + result.second);
+    }
+
+    @Test
+    public void testCollectStatisticsUsesBackgroundWarehouse() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "t0");
+
+        ConnectContext statsCtx = StatisticUtils.buildConnectContext();
+        Assertions.assertEquals(WarehouseManager.DEFAULT_WAREHOUSE_NAME, statsCtx.getCurrentWarehouseName());
+
+        Warehouse bgWarehouse = new DefaultWarehouse(1001L, "bg_wh_test");
+        StatisticsCollectJob statsJob = Mockito.mock(StatisticsCollectJob.class);
+        Mockito.when(statsJob.getDb()).thenReturn(db);
+        Mockito.when(statsJob.getTable()).thenReturn(table);
+        Mockito.when(statsJob.getName()).thenReturn("FULL");
+        Mockito.when(statsJob.getAnalyzeType()).thenReturn(StatsConstants.AnalyzeType.FULL);
+
+        AnalyzeStatus analyzeStatus = new NativeAnalyzeStatus(10001L, db.getId(), table.getId(),
+                Lists.newArrayList("v1"), StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.SCHEDULE, Maps.newHashMap(), LocalDateTime.now());
+
+        boolean[] active = new boolean[] {true};
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getBackgroundWarehouse(Invocation invocation) {
+                if (active[0]) {
+                    return bgWarehouse;
+                }
+                return invocation.proceed();
+            }
+
+            @Mock
+            public Warehouse getWarehouse(Invocation invocation, String warehouseName) {
+                if (active[0] && "bg_wh_test".equals(warehouseName)) {
+                    return bgWarehouse;
+                }
+                return invocation.proceed(warehouseName);
+            }
+        };
+
+        try {
+            new StatisticExecutor().collectStatistics(statsCtx, statsJob, analyzeStatus, false, true);
+            Assertions.assertEquals("bg_wh_test", statsCtx.getCurrentWarehouseName());
+        } finally {
+            active[0] = false;
+        }
     }
 }

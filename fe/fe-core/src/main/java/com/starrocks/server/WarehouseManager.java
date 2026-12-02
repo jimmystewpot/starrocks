@@ -543,6 +543,11 @@ public class WarehouseManager implements Writable {
 
     public void load(SRMetaBlockReader reader)
             throws SRMetaBlockEOFException, IOException, SRMetaBlockException {
+        if (reader != null && reader.getHeader() != null && reader.getHeader().getNumJson() > 0) {
+            throw new SRMetaBlockException("Image contains persisted warehouse metadata, but "
+                    + "enable_multi_warehouse=false. Set enable_multi_warehouse=true or drop "
+                    + "non-default warehouses before disabling.");
+        }
         // Create the default warehouse during the WarehouseManager::load() invoked by loadImage()
         // The default_warehouse is not persisted through WarehouseManager::save(), but some of the image loads and
         // postImageLoad actions may depend on default_warehouse to perform actions.
