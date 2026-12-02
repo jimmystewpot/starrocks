@@ -527,6 +527,29 @@ public class MultiWarehouseManagerTest {
 
         taskManager.getTaskRunScheduler().removePendingTaskRun(pendingRun, Constants.TaskRunState.SUCCESS);
 
+        // Expired MANUAL task with an active TaskRun whose status.properties is null still blocks DROP via run.getTask()
+        Task expiredManualTask = new Task("task_expired_manual");
+        expiredManualTask.setType(Constants.TaskType.MANUAL);
+        expiredManualTask.setState(Constants.TaskState.UNKNOWN);
+        expiredManualTask.setExpireTime(1L);
+        expiredManualTask.setProperties(Map.of("warehouse", "WH_DROP"));
+        taskManager.createTask(expiredManualTask);
+
+        TaskRun nullPropsRun = new TaskRun();
+        nullPropsRun.setTask(expiredManualTask);
+        nullPropsRun.setTaskId(expiredManualTask.getId());
+        nullPropsRun.setExecuteOption(new ExecuteOption(expiredManualTask));
+        TaskRunStatus nullPropsStatus = nullPropsRun.initStatus("query-2", System.currentTimeMillis());
+        nullPropsStatus.setState(Constants.TaskRunState.PENDING);
+        nullPropsStatus.setProperties(null);
+        taskManager.getTaskRunScheduler().addPendingTaskRun(nullPropsRun);
+
+        assertThatThrownBy(() -> manager.dropWarehouse(new DropWarehouseStmt(false, "wh_drop")))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("task");
+
+        taskManager.getTaskRunScheduler().removePendingTaskRun(nullPropsRun, Constants.TaskRunState.SUCCESS);
+
         // All 5 gates clear (only terminal RL STOPPED/CANCELLED, FINISHED Pipe, and finished MANUAL Task remain) -> DROP succeeds
         manager.dropWarehouse(new DropWarehouseStmt(false, "wh_drop"));
         assertThat(manager.warehouseExists("wh_drop")).isFalse();
