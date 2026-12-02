@@ -19,6 +19,8 @@ import com.starrocks.extension.ExtensionContext;
 import com.starrocks.extension.SRModule;
 import com.starrocks.extension.StarRocksExtension;
 import com.starrocks.persist.gson.IGsonBuilderFactory;
+import com.starrocks.qe.scheduler.slot.BaseSlotManager;
+import com.starrocks.server.WarehouseManager;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -38,7 +40,8 @@ public class MultiWarehouseExtension implements StarRocksExtension {
         }
         try {
             ctx.register(IGsonBuilderFactory.class, new MultiWarehouseGsonBuilderFactory());
-            // MultiWarehouseManager and MultiWarehouseSlotManager registrations are wired in Tasks 5-6.
+            ctx.registerConstructor(WarehouseManager.class, MultiWarehouseManager.class);
+            ctx.registerConstructor(BaseSlotManager.class, MultiWarehouseSlotManager.class);
             LOG.info("multi-warehouse: ENABLED");
         } catch (Throwable t) {
             throw new MultiWarehouseInitError("multi-warehouse enabled but failed to register", t);
