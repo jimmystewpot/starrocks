@@ -27,6 +27,10 @@ import com.starrocks.common.ExceptionChecker;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.StarOSAgent;
+import com.starrocks.persist.metablock.SRMetaBlockException;
+import com.starrocks.persist.metablock.SRMetaBlockHeader;
+import com.starrocks.persist.metablock.SRMetaBlockID;
+import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.PlanNodeId;
 import com.starrocks.planner.TupleDescriptor;
@@ -50,6 +54,7 @@ import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -651,6 +656,27 @@ public class WarehouseManagerTest {
         ErrorReportException exception = Assertions.assertThrows(ErrorReportException.class, () ->
                 warehouseManager.getAllComputeNodeIdsAssignToTablets(computeResource, Lists.newArrayList()));
         Assertions.assertEquals(ErrorCode.ERR_UNKNOWN_WAREHOUSE, exception.getErrorCode());
+    }
+
+    @Test
+    public void testLoadFailsFastWhenMetaBlockNonEmpty() throws Exception {
+        WarehouseManager mgr = new WarehouseManager();
+
+        SRMetaBlockReader nonEmptyReader = Mockito.mock(SRMetaBlockReader.class);
+        Mockito.when(nonEmptyReader.getHeader())
+                .thenReturn(new SRMetaBlockHeader(SRMetaBlockID.WAREHOUSE_MGR, 3));
+        SRMetaBlockException exception = Assertions.assertThrows(
+                SRMetaBlockException.class, () -> mgr.load(nonEmptyReader));
+        Assertions.assertTrue(exception.getMessage().contains("enable_multi_warehouse=false"),
+                () -> "Unexpected error message: " + exception.getMessage());
+        Assertions.assertFalse(mgr.warehouseExists(WarehouseManager.DEFAULT_WAREHOUSE_ID));
+
+        SRMetaBlockReader emptyReader = Mockito.mock(SRMetaBlockReader.class);
+        Mockito.when(emptyReader.getHeader())
+                .thenReturn(new SRMetaBlockHeader(SRMetaBlockID.WAREHOUSE_MGR, 0));
+        mgr.load(emptyReader);
+        Assertions.assertTrue(mgr.warehouseExists(WarehouseManager.DEFAULT_WAREHOUSE_ID));
+        Assertions.assertNotNull(mgr.getWarehouse(WarehouseManager.DEFAULT_WAREHOUSE_NAME));
     }
 
     private static class MockedWarehouse extends DefaultWarehouse {

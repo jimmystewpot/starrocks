@@ -68,6 +68,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -450,6 +451,24 @@ public class StarOSAgent {
         }
 
         removeWorkerFromMap(workerId, workerIpPort);
+    }
+
+    public void removeWorkerById(long workerId, long workerGroupId, String ipPort) throws DdlException {
+        prepare();
+        try {
+            client.removeWorker(serviceId, workerId, workerGroupId);
+        } catch (StarClientException e) {
+            if (e.getCode() != StatusCode.NOT_EXIST) {
+                throw new DdlException("Failed to remove worker. error: " + e.getMessage(), e);
+            }
+        }
+        try (LockCloseable lock = new LockCloseable(rwLock.writeLock())) {
+            workerToNode.remove(workerId);
+            if (ipPort != null && Objects.equals(workerToId.get(ipPort), workerId)) {
+                workerToId.remove(ipPort);
+            }
+        }
+        LOG.info("remove worker {} (id={}) from group {} success from StarMgr", ipPort, workerId, workerGroupId);
     }
 
     public void removeWorkerFromMap(long workerId, String workerIpPort) {
@@ -1185,6 +1204,35 @@ public class StarOSAgent {
             return addresses;
         } catch (StarClientException e) {
             throw new StarRocksException("Fail to get workers by default group id, error: " + e.getMessage());
+        }
+    }
+
+    public List<WorkerGroupDetailInfo> listAllWorkerGroups() throws StarRocksException {
+        prepare();
+        try {
+            List<WorkerGroupDetailInfo> groups = client.listWorkerGroup(serviceId, Collections.emptyList(), false);
+            return groups == null ? Collections.emptyList() : groups;
+        } catch (StarClientException e) {
+            throw new StarRocksException("Failed to list all worker groups. error: " + e.getMessage(), e);
+        }
+    }
+
+    public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) throws StarRocksException {
+        prepare();
+        try {
+            List<WorkerGroupDetailInfo> workerGroupDetailInfos =
+                    client.listWorkerGroup(serviceId, Collections.singletonList(workerGroupId), true);
+            if (workerGroupDetailInfos == null || workerGroupDetailInfos.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<WorkerInfo> workers = new ArrayList<>();
+            for (WorkerGroupDetailInfo detailInfo : workerGroupDetailInfos) {
+                workers.addAll(detailInfo.getWorkersInfoList());
+            }
+            return workers;
+        } catch (StarClientException e) {
+            throw new StarRocksException("Failed to list workers for worker group " + workerGroupId
+                    + ". error: " + e.getMessage(), e);
         }
     }
 
