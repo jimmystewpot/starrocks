@@ -61,6 +61,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -558,43 +559,56 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             Set<Long> workerGroupIds = new LinkedHashSet<>();
             collectWarehouseWorkerGroupIds(state.getWarehouseMgr(), workerGroupIds);
             if (workerGroupIds.isEmpty()) {
-                workerGroupIds.add(computeResource.getWorkerGroupId());
+                long fallbackWgId = computeResource != null
+                        ? computeResource.getWorkerGroupId()
+                        : StarOSAgent.DEFAULT_WORKER_GROUP_ID;
+                workerGroupIds.add(fallbackWgId);
+            }
+
+            // Snapshot StarMgr workers BEFORE reading FE ClusterInfo so a concurrent first
+            // heartbeat (which sets starletPort != 0 before addWorker) cannot be missed.
+            Map<Long, List<WorkerInfo>> workersByGroup = new LinkedHashMap<>();
+            for (long wgId : workerGroupIds) {
+                try {
+                    List<WorkerInfo> workers = starOSAgent.listWorkerGroupWorkers(wgId);
+                    if (workers != null) {
+                        workersByGroup.put(wgId, workers);
+                    }
+                } catch (Exception e) {
+                    LOG.warn("fail to delete unused worker in group {}, {}", wgId, e.getMessage(), e);
+                }
+            }
+            if (workersByGroup.isEmpty()) {
+                return 0;
             }
 
             Map<String, Long> feAddrToWorkerGroupId = new HashMap<>();
             collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getBackends(), feAddrToWorkerGroupId);
             collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getComputeNodes(), feAddrToWorkerGroupId);
 
-            for (long wgId : workerGroupIds) {
-                try {
-                    List<WorkerInfo> workers = starOSAgent.listWorkerGroupWorkers(wgId);
-                    if (workers == null) {
-                        continue;
-                    }
-                    for (WorkerInfo worker : workers) {
-                        String ipPort = worker.getIpPort();
-                        Long expectedWgId = feAddrToWorkerGroupId.get(ipPort);
-                        try {
-                            if (expectedWgId == null) {
-                                starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
-                                LOG.info("unused worker {} (id={}) removed from star mgr group {}",
-                                        ipPort, worker.getWorkerId(), wgId);
-                                cnt++;
-                            } else if (expectedWgId != wgId) {
-                                LOG.warn("misplaced worker {} (id={}) found in star mgr group {}, "
-                                                + "expected group {}; removing",
-                                        ipPort, worker.getWorkerId(), wgId, expectedWgId);
-                                starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
-                                MISPLACED_WORKER_REMOVAL_COUNTER.increase(1L);
-                                cnt++;
-                            }
-                        } catch (Exception e) {
-                            LOG.warn("fail to remove worker {} (id={}) from group {}: {}",
-                                    ipPort, worker.getWorkerId(), wgId, e.getMessage(), e);
+            for (Map.Entry<Long, List<WorkerInfo>> entry : workersByGroup.entrySet()) {
+                long wgId = entry.getKey();
+                for (WorkerInfo worker : entry.getValue()) {
+                    String ipPort = worker.getIpPort();
+                    Long expectedWgId = feAddrToWorkerGroupId.get(ipPort);
+                    try {
+                        if (expectedWgId == null) {
+                            starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
+                            LOG.info("unused worker {} (id={}) removed from star mgr group {}",
+                                    ipPort, worker.getWorkerId(), wgId);
+                            cnt++;
+                        } else if (expectedWgId != wgId) {
+                            LOG.warn("misplaced worker {} (id={}) found in star mgr group {}, "
+                                            + "expected group {}; removing",
+                                    ipPort, worker.getWorkerId(), wgId, expectedWgId);
+                            starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
+                            MISPLACED_WORKER_REMOVAL_COUNTER.increase(1L);
+                            cnt++;
                         }
+                    } catch (Exception e) {
+                        LOG.warn("fail to remove worker {} (id={}) from group {}: {}",
+                                ipPort, worker.getWorkerId(), wgId, e.getMessage(), e);
                     }
-                } catch (Exception e) {
-                    LOG.warn("fail to delete unused worker in group {}, {}", wgId, e.getMessage(), e);
                 }
             }
         } catch (Exception e) {
@@ -620,14 +634,16 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         try {
             GlobalStateMgr state = GlobalStateMgr.getCurrentState();
             StarOSAgent starOSAgent = state.getStarOSAgent();
-            Set<Long> liveGroupIds = new HashSet<>();
-            liveGroupIds.add(StarOSAgent.DEFAULT_WORKER_GROUP_ID);
-            collectWarehouseWorkerGroupIds(state.getWarehouseMgr(), liveGroupIds);
-
+            // Snapshot StarMgr worker groups BEFORE reading FE warehouses so a concurrent
+            // CREATE WAREHOUSE that finishes registering in FE during the RPC is not treated as an orphan.
             List<WorkerGroupDetailInfo> allGroups = starOSAgent.listAllWorkerGroups();
             if (allGroups == null) {
                 return 0;
             }
+
+            Set<Long> liveGroupIds = new HashSet<>();
+            liveGroupIds.add(StarOSAgent.DEFAULT_WORKER_GROUP_ID);
+            collectWarehouseWorkerGroupIds(state.getWarehouseMgr(), liveGroupIds);
 
             Set<Long> orphanGroupIds = new HashSet<>();
             for (WorkerGroupDetailInfo group : allGroups) {
