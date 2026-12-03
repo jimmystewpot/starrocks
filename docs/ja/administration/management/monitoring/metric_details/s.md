@@ -103,6 +103,18 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: -
 - 説明: `/proc/net/snmp`によって返されるメトリクス。
 
+## `starmgr_meta_sync_misplaced_worker_removal_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: 共有データモード専用。Leader FE 上の `StarMgrMetaSyncer` が定期的なメタデータ同期中に、誤配置された StarMgr ワーカーを削除した累計回数（`starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total` として公開）。StarMgr ワーカーグループ内のワーカーと同じ `host:starlet_port` を持つ登録済みの FE Backend または Compute Node が別のワーカーグループに属している場合（たとえば古いワーカーメタデータが削除される前に Pod IP が別 Warehouse に再利用された場合）、そのワーカーは誤配置とみなされ、ワーカー ID 指定で削除されます。これにより、そのノードは次のハートビートで正しいワーカーグループへ再登録できます。Leader FE 上でのみ登録およびインクリメントされます。
+
+## `starmgr_meta_sync_worker_group_deletion_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: 共有データモード専用。Leader FE 上の `StarMgrMetaSyncer` が定期的なメタデータ同期中に、孤立した StarMgr ワーカーグループを削除した累計回数（`starrocks_fe_starmgr_meta_sync_worker_group_deletion_total` として公開）。`enable_multi_warehouse` が `true`、かつ `warehouse_orphan_worker_group_cleanup_mode` が `DELETE` に設定されており、孤立ワーカーグループ（デフォルトのワーカーグループでも稼働中のどの FE Warehouse に属するワーカーグループでもないもの）が `warehouse_orphan_worker_group_clean_delay_sec` 秒以上継続して StarMgr から正常に削除された場合にのみ増加します。Leader FE 上でのみ登録およびインクリメントされます。
+
 ## `staros_shard_info_fallback_cache_entries`
 
 - 単位: カウント

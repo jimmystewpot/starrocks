@@ -109,6 +109,18 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: -
 - Description: Metrics returned by `/proc/net/snmp`.
 
+## `starmgr_meta_sync_misplaced_worker_removal_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Cumulative number of misplaced StarMgr workers removed by `StarMgrMetaSyncer` on the Leader FE during periodic metadata synchronization (exported under `starrocks_fe_starmgr_meta_sync_misplaced_worker_removal_total`). A worker in a StarMgr worker group is considered misplaced when a registered FE backend or compute node with the same `host:starlet_port` belongs to a different worker group (for example, when a node IP is recycled across warehouses before stale worker metadata is cleaned). Removing the stale entry by worker ID allows the node to re-register into its expected worker group on the next heartbeat. Registered and incremented only on the Leader FE.
+
+## `starmgr_meta_sync_worker_group_deletion_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Cumulative number of orphan StarMgr worker groups deleted by `StarMgrMetaSyncer` on the Leader FE during periodic metadata synchronization (exported under `starrocks_fe_starmgr_meta_sync_worker_group_deletion_total`). Increments only when `enable_multi_warehouse` is `true`, `warehouse_orphan_worker_group_cleanup_mode` is set to `DELETE`, and an orphan worker group (neither the default worker group nor owned by any live FE warehouse) has persisted for at least `warehouse_orphan_worker_group_clean_delay_sec` seconds and is successfully deleted from StarMgr. Registered and incremented only on the Leader FE.
+
 ## `staros_shard_info_fallback_cache_entries`
 
 - Unit: Count
