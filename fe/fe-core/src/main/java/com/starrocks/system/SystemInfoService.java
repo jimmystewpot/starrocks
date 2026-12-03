@@ -229,16 +229,20 @@ public class SystemInfoService implements GsonPostProcessable {
     public void addComputeNode(String host, int heartbeatPort, String warehouse, String cnGroupName) throws DdlException {
         ComputeNode newComputeNode = new ComputeNode(GlobalStateMgr.getCurrentState().getNextId(), host, heartbeatPort);
         newComputeNode.setBackendState(BackendState.using);
-        // NOTICE: this will not update the state of warehouse, only set WarehouseId and groupId of newComputeNode.
-        addComputeNodeToWarehouse(newComputeNode, warehouse, cnGroupName);
+        WarehouseManager warehouseMgr = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        try (WarehouseManager.NodeAttachGuard ignored = warehouseMgr != null
+                ? warehouseMgr.acquireNodeAttachGuard() : WarehouseManager.NO_OP_NODE_ATTACH_GUARD) {
+            // NOTICE: this will not update the state of warehouse, only set WarehouseId and groupId of newComputeNode.
+            addComputeNodeToWarehouse(newComputeNode, warehouse, cnGroupName);
 
-        // try to record the historical compute nodes
-        // This will trigger another wal persist if update historical nodes is enabled.
-        tryUpdateHistoricalComputeNodes(newComputeNode.getWarehouseId(), newComputeNode.getWorkerGroupId());
+            // try to record the historical compute nodes
+            // This will trigger another wal persist if update historical nodes is enabled.
+            tryUpdateHistoricalComputeNodes(newComputeNode.getWarehouseId(), newComputeNode.getWorkerGroupId());
 
-        // log
-        GlobalStateMgr.getCurrentState().getEditLog().logAddComputeNode(
-                newComputeNode, wal -> replayAddComputeNode((ComputeNode) wal));
+            // log
+            GlobalStateMgr.getCurrentState().getEditLog().logAddComputeNode(
+                    newComputeNode, wal -> replayAddComputeNode((ComputeNode) wal));
+        }
         LOG.info("finished to add {} ", newComputeNode);
 
         // compute nodes are changed, regenerate tablet number metrics
@@ -342,15 +346,19 @@ public class SystemInfoService implements GsonPostProcessable {
     private void addBackend(String host, int heartbeatPort, String warehouse, String cnGroupName) throws DdlException {
         Backend newBackend = new Backend(GlobalStateMgr.getCurrentState().getNextId(), host, heartbeatPort);
         newBackend.setBackendState(BackendState.using);
-        // NOTICE: this will not update the state of warehouse, only set WarehouseId and groupId of newBackend.
-        addComputeNodeToWarehouse(newBackend, warehouse, cnGroupName);
+        WarehouseManager warehouseMgr = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        try (WarehouseManager.NodeAttachGuard ignored = warehouseMgr != null
+                ? warehouseMgr.acquireNodeAttachGuard() : WarehouseManager.NO_OP_NODE_ATTACH_GUARD) {
+            // NOTICE: this will not update the state of warehouse, only set WarehouseId and groupId of newBackend.
+            addComputeNodeToWarehouse(newBackend, warehouse, cnGroupName);
 
-        // try to record the historical backend nodes
-        // This will trigger another wal persist if update historical nodes is enabled.
-        tryUpdateHistoricalBackends(newBackend.getWarehouseId(), newBackend.getWorkerGroupId());
+            // try to record the historical backend nodes
+            // This will trigger another wal persist if update historical nodes is enabled.
+            tryUpdateHistoricalBackends(newBackend.getWarehouseId(), newBackend.getWorkerGroupId());
 
-        // log
-        GlobalStateMgr.getCurrentState().getEditLog().logAddBackend(newBackend, wal -> replayAddBackend((Backend) wal));
+            // log
+            GlobalStateMgr.getCurrentState().getEditLog().logAddBackend(newBackend, wal -> replayAddBackend((Backend) wal));
+        }
         LOG.info("finished to add {} ", newBackend);
 
         // backends are changed, regenerate tablet number metrics
