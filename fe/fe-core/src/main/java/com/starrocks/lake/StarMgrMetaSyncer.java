@@ -520,7 +520,7 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
     }
 
     private static void collectFeWorkerGroupByAddr(List<? extends ComputeNode> nodes,
-                                                   Map<String, Long> feAddrToWorkerGroupId) {
+                                                   Map<String, Set<Long>> feAddrToWorkerGroupIds) {
         if (nodes == null) {
             return;
         }
@@ -528,7 +528,8 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             if (node.getStarletPort() != 0) {
                 String workerAddr = NetUtils.getHostPortInAccessibleFormat(node.getHost(),
                         node.getStarletPort());
-                feAddrToWorkerGroupId.put(workerAddr, node.getWorkerGroupId());
+                feAddrToWorkerGroupIds.computeIfAbsent(workerAddr, k -> new LinkedHashSet<>())
+                        .add(node.getWorkerGroupId());
             }
         }
     }
@@ -582,25 +583,25 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 return 0;
             }
 
-            Map<String, Long> feAddrToWorkerGroupId = new HashMap<>();
-            collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getBackends(), feAddrToWorkerGroupId);
-            collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getComputeNodes(), feAddrToWorkerGroupId);
+            Map<String, Set<Long>> feAddrToWorkerGroupIds = new HashMap<>();
+            collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getBackends(), feAddrToWorkerGroupIds);
+            collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getComputeNodes(), feAddrToWorkerGroupIds);
 
             for (Map.Entry<Long, List<WorkerInfo>> entry : workersByGroup.entrySet()) {
                 long wgId = entry.getKey();
                 for (WorkerInfo worker : entry.getValue()) {
                     String ipPort = worker.getIpPort();
-                    Long expectedWgId = feAddrToWorkerGroupId.get(ipPort);
+                    Set<Long> expectedWgIds = feAddrToWorkerGroupIds.get(ipPort);
                     try {
-                        if (expectedWgId == null) {
+                        if (expectedWgIds == null || expectedWgIds.isEmpty()) {
                             starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
                             LOG.info("unused worker {} (id={}) removed from star mgr group {}",
                                     ipPort, worker.getWorkerId(), wgId);
                             cnt++;
-                        } else if (expectedWgId != wgId) {
+                        } else if (!expectedWgIds.contains(wgId)) {
                             LOG.warn("misplaced worker {} (id={}) found in star mgr group {}, "
-                                            + "expected group {}; removing",
-                                    ipPort, worker.getWorkerId(), wgId, expectedWgId);
+                                            + "expected group(s) {}; removing",
+                                    ipPort, worker.getWorkerId(), wgId, expectedWgIds);
                             starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
                             MISPLACED_WORKER_REMOVAL_COUNTER.increase(1L);
                             cnt++;
