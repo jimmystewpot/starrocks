@@ -2810,4 +2810,63 @@ public class StarMgrMetaSyncerTest {
         Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorker());
         Assertions.assertTrue(removedCalls.isEmpty(), () -> "Unexpected removals: " + removedCalls);
     }
+
+    @Test
+    public void testDeleteUnusedWorkerGroupSkipsWhileWarehouseCreationInProgress() {
+        boolean savedEnable = Config.enable_multi_warehouse;
+        String savedMode = Config.warehouse_orphan_worker_group_cleanup_mode;
+        long savedDelay = Config.warehouse_orphan_worker_group_clean_delay_sec;
+
+        try {
+            Config.enable_multi_warehouse = true;
+            Config.warehouse_orphan_worker_group_cleanup_mode = "DELETE";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 0L;
+
+            AtomicBoolean creationInProgress = new AtomicBoolean(true);
+            MockedWarehouseManager whMgr = new MockedWarehouseManager() {
+                @Override
+                public boolean isWarehouseCreationInProgress() {
+                    return creationInProgress.get();
+                }
+            };
+            whMgr.initDefaultWarehouse();
+
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return whMgr;
+                }
+            };
+
+            List<Long> deletedGroups = new ArrayList<>();
+            new MockUp<StarOSAgent>() {
+                @Mock
+                public List<WorkerGroupDetailInfo> listAllWorkerGroups() {
+                    return Lists.newArrayList(
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(0L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(606L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(707L).build());
+                }
+
+                @Mock
+                public void deleteWorkerGroup(long groupId) {
+                    deletedGroups.add(groupId);
+                }
+            };
+
+            // While CREATE WAREHOUSE is in progress, even at delay=0 nothing is deleted.
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+
+            // Once CREATE publishes group 606L and clears creationInProgress, only true orphan 707L is deleted.
+            whMgr.addWarehouse(new TestWarehouse(6L, "wh_created", Lists.newArrayList(606L)));
+            creationInProgress.set(false);
+            Assertions.assertEquals(1, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertEquals(Lists.newArrayList(707L), deletedGroups);
+        } finally {
+            Config.enable_multi_warehouse = savedEnable;
+            Config.warehouse_orphan_worker_group_cleanup_mode = savedMode;
+            Config.warehouse_orphan_worker_group_clean_delay_sec = savedDelay;
+        }
+    }
 }
