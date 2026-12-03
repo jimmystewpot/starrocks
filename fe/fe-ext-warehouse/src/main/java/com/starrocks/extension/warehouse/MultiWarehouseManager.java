@@ -184,21 +184,37 @@ public class MultiWarehouseManager extends WarehouseManager {
                     ? updates.get(WarehousePropertyValidator.PROP_COMMENT)
                     : null;
 
+            int oldReplica = parseReplicaNum(current.getProperties());
+            long primaryWgId = current.getPrimaryWorkerGroupId();
+            StarOSAgent starOSAgent = null;
+            boolean updatedStarMgrReplica = false;
             if (updates != null && updates.containsKey(WarehousePropertyValidator.PROP_REPLICA_NUM)) {
                 int newReplica = parseReplicaNum(mergedProps);
-                StarOSAgent starOSAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
-                if (starOSAgent == null) {
-                    throw new DdlException("StarOSAgent is not initialized");
-                }
-                long primaryWgId = current.getPrimaryWorkerGroupId();
-                if (primaryWgId >= 0L) {
+                if (newReplica != oldReplica && primaryWgId >= 0L) {
+                    starOSAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
+                    if (starOSAgent == null) {
+                        throw new DdlException("StarOSAgent is not initialized");
+                    }
                     starOSAgent.updateWorkerGroup(primaryWgId, newReplica);
+                    updatedStarMgrReplica = true;
                 }
             }
 
             ManagedWarehouse updated = current.withProperties(mergedProps, newComment, System.currentTimeMillis());
-            GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
-                    obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+            try {
+                GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
+                        obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+            } catch (Throwable t) {
+                if (updatedStarMgrReplica && starOSAgent != null && primaryWgId >= 0L) {
+                    try {
+                        starOSAgent.updateWorkerGroup(primaryWgId, oldReplica);
+                    } catch (Throwable revertError) {
+                        LOG.warn("Failed to revert StarMgr replica_num to {} for worker group {} after EditLog failure",
+                                oldReplica, primaryWgId, revertError);
+                    }
+                }
+                throw t;
+            }
             LOG.info("Altered warehouse '{}' (id={})", whName, current.getId());
         }
     }
@@ -573,7 +589,15 @@ public class MultiWarehouseManager extends WarehouseManager {
     }
 
     private void notifyAlterListeners(Warehouse previous, Warehouse updated) {
-        if (previous == null || previous.isAvailable() == updated.isAvailable()) {
+        if (previous == null) {
+            return;
+        }
+        if (previous.isAvailable() == updated.isAvailable()) {
+            notifyListeners(listener -> {
+                if (listener instanceof ExtendedWarehouseEventListener ext) {
+                    ext.onAlterWarehouse(updated);
+                }
+            });
             return;
         }
         if (!updated.isAvailable()) {
@@ -709,6 +733,11 @@ public class MultiWarehouseManager extends WarehouseManager {
             blockers.add(nonTerminalTasks + " non-terminal task(s)");
         }
 
+        long activeQuerySlots = countActiveQuerySlots(gsm, whId);
+        if (activeQuerySlots > 0) {
+            blockers.add(activeQuerySlots + " active/queued query slot(s)");
+        }
+
         if (!blockers.isEmpty()) {
             throw new DdlException("Cannot drop warehouse '" + whName + "' because it is still referenced by: "
                     + String.join(", ", blockers));
@@ -733,6 +762,18 @@ public class MultiWarehouseManager extends WarehouseManager {
             }
         }
         return new long[] {cnCount, beCount};
+    }
+
+    private static long countActiveQuerySlots(GlobalStateMgr gsm, long warehouseId) {
+        com.starrocks.qe.scheduler.slot.BaseSlotManager slotManager = gsm == null ? null : gsm.getSlotManager();
+        if (slotManager == null) {
+            return 0L;
+        }
+        com.starrocks.qe.scheduler.slot.BaseSlotTracker tracker = slotManager.getSlotTracker(warehouseId);
+        if (tracker == null) {
+            return 0L;
+        }
+        return tracker.getCurrentCurrency() + tracker.getQueuePendingLength();
     }
 
     private static long countActiveRoutineLoadJobs(GlobalStateMgr gsm, long warehouseId) {

@@ -37,4 +37,12 @@ public interface ExtendedWarehouseEventListener extends WarehouseEventListener {
      */
     default void onResumeWarehouse(Warehouse wh) {
     }
+
+    /**
+     * Called when a warehouse's properties are altered without changing its availability state.
+     *
+     * @param wh the altered warehouse
+     */
+    default void onAlterWarehouse(Warehouse wh) {
+    }
 }
