@@ -517,28 +517,31 @@ public class MultiWarehouseSlotManagerTest {
         // pending1/pending2 were removed from BaseSlotManager.requestFeNameToSlots too (no leak if FE later dies).
         assertThat(getRequestFeSlotsFromBase(manager, FE_NAME)).containsExactly(running);
 
-        // Release running slot while still suspended and submit a new slot: must NOT be admitted while suspended.
+        // Release running slot while still suspended and submit a new slot: must fail fast while suspended.
         manager.releaseSlotAsync(101L, running.getSlotId());
         LogicalSlot duringSuspend = createSlot(101L, 1, 300_000L);
         manager.requireSlotAsync(duringSuspend);
 
         awaitUntil(() -> running.getState() == LogicalSlot.State.RELEASED
                 && manager.getSlotTracker(101L).getCurrentCurrency() == 0
-                && manager.getSlotTracker(101L).getQueuePendingLength() == 1);
-        // Give RequestWorker a chance to run schedule() and verify it still does not admit duringSuspend.
-        manager.notifyResourceUsageAvailable();
-        Thread.sleep(50L);
-        assertThat(duringSuspend.getState()).isEqualTo(LogicalSlot.State.REQUIRING);
-        assertThat(env.rpcRequests).doesNotContainKey(duringSuspend.getSlotId());
+                && env.rpcRequests.containsKey(duringSuspend.getSlotId()));
+        assertThat(duringSuspend.getState()).isEqualTo(LogicalSlot.State.CANCELLED);
+        assertThat(env.rpcRequests.get(duringSuspend.getSlotId()).getStatus().getStatus_code())
+                .isEqualTo(TStatusCode.INTERNAL_ERROR);
+        assertThat(env.rpcRequests.get(duringSuspend.getSlotId()).getStatus().getError_msgs())
+                .anySatisfy(msg -> assertThat(msg).contains("has been suspended"));
+        assertThat(manager.getSlotTracker(101L).getQueuePendingLength()).isZero();
 
-        // Resume re-enables admission and schedules queued work.
+        // Resume re-enables admission for subsequent queries.
         ManagedWarehouse resumedWhA = suspendedWhA.withState(WarehouseState.RUNNING, System.currentTimeMillis());
         env.warehouses.put(101L, resumedWhA);
         manager.onResumeWarehouse(resumedWhA);
 
-        awaitUntil(() -> env.rpcRequests.containsKey(duringSuspend.getSlotId()));
-        assertThat(duringSuspend.getState()).isEqualTo(LogicalSlot.State.ALLOCATED);
-        assertThat(env.rpcRequests.get(duringSuspend.getSlotId()).getStatus().getStatus_code())
+        LogicalSlot afterResume = createSlot(101L, 1, 300_000L);
+        manager.requireSlotAsync(afterResume);
+        awaitUntil(() -> env.rpcRequests.containsKey(afterResume.getSlotId()));
+        assertThat(afterResume.getState()).isEqualTo(LogicalSlot.State.ALLOCATED);
+        assertThat(env.rpcRequests.get(afterResume.getSlotId()).getStatus().getStatus_code())
                 .isEqualTo(TStatusCode.OK);
     }
 
@@ -861,6 +864,79 @@ public class MultiWarehouseSlotManagerTest {
                     .getMetric(String.valueOf(i)).getValue() - baseline[i];
         }
         return delta;
+    }
+
+    @Test
+    public void testRequireSlotAfterSuspendFailsFastWithoutWaitingForTimeout() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        ManagedWarehouse whA = createRunningWarehouse(101L, "wh_a", 1001L, Map.of());
+        ManagedWarehouse whB = createRunningWarehouse(202L, "wh_b", 2002L, Map.of());
+        BackendResourceStat.getInstance().setNumCoresOfBe(101L, 11L, 8);
+        BackendResourceStat.getInstance().setNumCoresOfBe(202L, 21L, 8);
+
+        TestEnv env = setupTestEnv(List.of(whA, whB), List.of(), Map.of());
+        ResourceUsageMonitor monitor = new ResourceUsageMonitor();
+        MultiWarehouseSlotManager manager = track(new MultiWarehouseSlotManager(monitor));
+        env.setSlotManager(manager);
+        manager.doStart();
+
+        // Suspend whA first, then submit an in-flight slot that raced past acquireComputeResource().
+        ManagedWarehouse suspendedA = whA.withState(WarehouseState.SUSPENDED, FE_START_MS + 1000L);
+        env.warehouses.put(101L, suspendedA);
+        manager.onSuspendWarehouse(suspendedA);
+        awaitUntil(() -> ((WarehouseSlotTracker) manager.getSlotTracker(101L)).isSuspended());
+
+        LogicalSlot lateSlot = createSlot(101L, 1, 300_000L);
+        manager.requireSlotAsync(lateSlot);
+
+        awaitUntil(() -> env.rpcRequests.containsKey(lateSlot.getSlotId()));
+        assertThat(lateSlot.getState()).isEqualTo(LogicalSlot.State.CANCELLED);
+        assertThat(env.rpcRequests.get(lateSlot.getSlotId()).getStatus().getStatus_code())
+                .isEqualTo(TStatusCode.INTERNAL_ERROR);
+        assertThat(env.rpcRequests.get(lateSlot.getSlotId()).getStatus().getError_msgs())
+                .anyMatch(msg -> msg.contains("has been suspended"));
+        assertThat(manager.getSlotTracker(101L).getQueuePendingLength()).isZero();
+        assertThat(getRequestFeSlotsFromBase(manager, FE_NAME)).doesNotContain(lateSlot);
+
+        // whB continues allocating normally.
+        LogicalSlot slotB = createSlot(202L, 1, 300_000L);
+        manager.requireSlotAsync(slotB);
+        awaitUntil(() -> env.rpcRequests.containsKey(slotB.getSlotId()));
+        assertThat(env.rpcRequests.get(slotB.getSlotId()).getStatus().getStatus_code())
+                .isEqualTo(TStatusCode.OK);
+    }
+
+    @Test
+    public void testAlterWarehouseQueueLimitWakesQueuedSlotsImmediately() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        ManagedWarehouse whA = createRunningWarehouse(101L, "wh_a", 1001L, Map.of(
+                WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "1"));
+        BackendResourceStat.getInstance().setNumCoresOfBe(101L, 11L, 16);
+
+        TestEnv env = setupTestEnv(List.of(whA), List.of(), Map.of());
+        ResourceUsageMonitor monitor = new ResourceUsageMonitor();
+        MultiWarehouseSlotManager manager = track(new MultiWarehouseSlotManager(monitor));
+        env.setSlotManager(manager);
+        manager.doStart();
+
+        LogicalSlot running = createSlot(101L, 1, 300_000L);
+        LogicalSlot queued = createSlot(101L, 1, 300_000L);
+        manager.requireSlotAsync(running);
+        awaitUntil(() -> env.rpcRequests.containsKey(running.getSlotId()));
+        manager.requireSlotAsync(queued);
+        awaitUntil(() -> manager.getSlotTracker(101L).getQueuePendingLength() == 1);
+
+        // Alter concurrency limit from 1 to 2 and notify via onAlterWarehouse -> queued slot must wake immediately.
+        ManagedWarehouse altered = whA.withProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "2"), null, FE_START_MS + 2000L);
+        env.warehouses.put(101L, altered);
+        manager.onAlterWarehouse(altered);
+
+        awaitUntil(() -> env.rpcRequests.containsKey(queued.getSlotId()));
+        assertThat(env.rpcRequests.get(queued.getSlotId()).getStatus().getStatus_code())
+                .isEqualTo(TStatusCode.OK);
+        assertThat(manager.getSlotTracker(101L).getCurrentCurrency()).isEqualTo(2);
+        assertThat(manager.getSlotTracker(101L).getQueuePendingLength()).isZero();
     }
 
     @SuppressWarnings("unchecked")

@@ -258,6 +258,14 @@ public class MultiWarehouseSlotManager extends BaseSlotManager implements Extend
     }
 
     @Override
+    public void onAlterWarehouse(Warehouse wh) {
+        if (wh == null) {
+            return;
+        }
+        requests.add(() -> handleAlterWarehouseTask(wh));
+    }
+
+    @Override
     public void onCreateCNGroup(Warehouse wh, long workerGroupId) {
         // Phase 1 has a single default CNGroup per warehouse.
     }
@@ -302,6 +310,18 @@ public class MultiWarehouseSlotManager extends BaseSlotManager implements Extend
         tracker.updateWarehouse(wh);
         tracker.setSuspended(false);
         tracker.refreshStrategyOptionsOnWorker();
+    }
+
+    private void handleAlterWarehouseTask(Warehouse wh) {
+        long warehouseId = wh.getId();
+        if (droppedWarehouseIds.contains(warehouseId)) {
+            return;
+        }
+        WarehouseSlotTracker tracker = trackers.get(warehouseId);
+        if (tracker != null) {
+            tracker.updateWarehouse(wh);
+            tracker.refreshStrategyOptionsOnWorker();
+        }
     }
 
     private void handleDropWarehouseTask(Warehouse wh) {
@@ -469,6 +489,14 @@ public class MultiWarehouseSlotManager extends BaseSlotManager implements Extend
                         for (LogicalSlot expiredSlot : expiredSlots) {
                             handleReleaseSlotTask(expiredSlot);
                         }
+                    }
+                    if (tracker.isSuspended()) {
+                        if (tracker.getQueuePendingLength() > 0) {
+                            cancelPendingSlots(tracker,
+                                    "Warehouse '" + tracker.getWarehouseName() + "' has been suspended");
+                            clearHeldByMemoryGate(warehouseId);
+                        }
+                        continue;
                     }
                     Collection<LogicalSlot> slotsToAllocate = tracker.peakSlotsToAllocate();
                     if (!slotsToAllocate.isEmpty()) {

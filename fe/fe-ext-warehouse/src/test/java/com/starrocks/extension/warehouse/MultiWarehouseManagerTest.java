@@ -558,6 +558,58 @@ public class MultiWarehouseManagerTest {
         Mockito.verify(starOSAgent).deleteWorkerGroup(whDrop.getPrimaryWorkerGroupId());
     }
 
+    @Test
+    public void testAlterReplicaRollbackNoOpSkipAlterNotificationAndActiveSlotDropGate() throws Exception {
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_alt", Map.of("replica_num", "1"), null));
+        ManagedWarehouse initial = (ManagedWarehouse) manager.getWarehouse("wh_alt");
+        long wgId = initial.getPrimaryWorkerGroupId();
+
+        ExtendedWarehouseEventListener alterListener = Mockito.mock(ExtendedWarehouseEventListener.class);
+        manager.getWarehouseListeners().add(alterListener);
+
+        // 1. Altering replica_num to the same value skips StarMgr RPC while still notifying onAlterWarehouse.
+        manager.alterWarehouse(new AlterWarehouseStmt("wh_alt", Map.of("replica_num", "1")));
+        Mockito.verify(starOSAgent, Mockito.never()).updateWorkerGroup(Mockito.anyLong(), Mockito.anyInt());
+        Mockito.verify(alterListener, Mockito.times(1)).onAlterWarehouse(Mockito.any(Warehouse.class));
+
+        // 2. Altering replica_num 1 -> 2 when EditLog fails reverts StarMgr back to 1 and keeps FE at 1.
+        Mockito.doThrow(new RuntimeException("simulated BDBJE failure"))
+                .when(editLog).logJsonObject(Mockito.eq(OperationType.OP_ALTER_WAREHOUSE), Mockito.any(),
+                        Mockito.any(WALApplier.class));
+        assertThatThrownBy(() -> manager.alterWarehouse(new AlterWarehouseStmt("wh_alt", Map.of("replica_num", "2"))))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated BDBJE failure");
+        Mockito.verify(starOSAgent).updateWorkerGroup(wgId, 2);
+        Mockito.verify(starOSAgent).updateWorkerGroup(wgId, 1);
+        assertThat(((ManagedWarehouse) manager.getWarehouse("wh_alt")).getProperty("replica_num")).contains("1");
+
+        // Restore normal EditLog behavior for drop test.
+        Mockito.doAnswer(inv -> {
+            Object obj = inv.getArgument(1);
+            WALApplier applier = inv.getArgument(2);
+            if (applier != null) {
+                applier.apply(obj);
+            }
+            return null;
+        }).when(editLog).logJsonObject(Mockito.anyShort(), Mockito.any(), Mockito.any(WALApplier.class));
+
+        // 3. Active query slot on SlotManager blocks DROP WAREHOUSE even with 0 CNs attached.
+        BaseSlotManager slotManager = GlobalStateMgr.getCurrentState().getSlotManager();
+        com.starrocks.qe.scheduler.slot.BaseSlotTracker activeTracker =
+                Mockito.mock(com.starrocks.qe.scheduler.slot.BaseSlotTracker.class);
+        Mockito.when(activeTracker.getCurrentCurrency()).thenReturn(1);
+        Mockito.when(activeTracker.getQueuePendingLength()).thenReturn(0L);
+        Mockito.when(slotManager.getSlotTracker(initial.getId())).thenReturn(activeTracker);
+
+        assertThatThrownBy(() -> manager.dropWarehouse(new DropWarehouseStmt(false, "wh_alt")))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("query slot");
+
+        Mockito.when(activeTracker.getCurrentCurrency()).thenReturn(0);
+        manager.dropWarehouse(new DropWarehouseStmt(false, "wh_alt"));
+        assertThat(manager.warehouseExists("wh_alt")).isFalse();
+    }
+
     private static class TestRoutineLoadJob extends KafkaRoutineLoadJob {
         TestRoutineLoadJob(long id, String name, long dbId, long tableId, long warehouseId, JobState state) {
             super(id, name, dbId, tableId, "127.0.0.1:9092", "topic");
