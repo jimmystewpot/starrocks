@@ -610,6 +610,36 @@ public class MultiWarehouseManagerTest {
         assertThat(manager.warehouseExists("wh_alt")).isFalse();
     }
 
+    @Test
+    public void testCreateWarehouseMarksCreationInProgressDuringStarMgrAndEditLogWindow() throws Exception {
+        assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+
+        boolean[] observedInProgressDuringEditLog = new boolean[] {false};
+        Mockito.doAnswer(inv -> {
+            observedInProgressDuringEditLog[0] = manager.isWarehouseCreationInProgress();
+            Object obj = inv.getArgument(1);
+            WALApplier applier = inv.getArgument(2);
+            if (applier != null) {
+                applier.apply(obj);
+            }
+            return null;
+        }).when(editLog).logJsonObject(Mockito.eq(OperationType.OP_CREATE_WAREHOUSE),
+                Mockito.any(), Mockito.any(WALApplier.class));
+
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_inflight", Map.of(), null));
+        assertThat(observedInProgressDuringEditLog[0]).isTrue();
+        assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+
+        // Also resets cleanly to false if EditLog fails.
+        Mockito.doThrow(new RuntimeException("editlog failure"))
+                .when(editLog).logJsonObject(Mockito.eq(OperationType.OP_CREATE_WAREHOUSE),
+                        Mockito.any(), Mockito.any(WALApplier.class));
+        assertThatThrownBy(() -> manager.createWarehouse(
+                new CreateWarehouseStmt(false, "wh_inflight_fail", Map.of(), null)))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+    }
+
     private static class TestRoutineLoadJob extends KafkaRoutineLoadJob {
         TestRoutineLoadJob(long id, String name, long dbId, long tableId, long warehouseId, JobState state) {
             super(id, name, dbId, tableId, "127.0.0.1:9092", "topic");

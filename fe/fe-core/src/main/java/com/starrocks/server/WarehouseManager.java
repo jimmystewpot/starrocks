@@ -570,6 +570,15 @@ public class WarehouseManager implements Writable {
         return warehouseEventListeners;
     }
 
+    /**
+     * Returns {@code true} while a {@code CREATE WAREHOUSE} operation is in progress between
+     * creating the StarMgr worker group and committing/publishing the warehouse in FE metadata.
+     * Used by {@code StarMgrMetaSyncer} to avoid deleting in-flight worker groups as orphans.
+     */
+    public boolean isWarehouseCreationInProgress() {
+        return false;
+    }
+
     public ComputeResourceProvider getComputeResourceProvider() {
         return computeResourceProvider;
     }

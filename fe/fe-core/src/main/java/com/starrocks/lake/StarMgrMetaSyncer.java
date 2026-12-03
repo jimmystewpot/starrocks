@@ -642,9 +642,17 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 return 0;
             }
 
+            // Defer orphan evaluation if CREATE WAREHOUSE is mid-flight between StarMgr worker-group
+            // creation and FE metadata publication; preserves tracked first-seen timestamps for the next pass.
+            WarehouseManager warehouseMgr = state.getWarehouseMgr();
+            if (warehouseMgr != null && warehouseMgr.isWarehouseCreationInProgress()) {
+                LOG.info("skipping orphan worker group cleanup while warehouse creation is in progress");
+                return 0;
+            }
+
             Set<Long> liveGroupIds = new HashSet<>();
             liveGroupIds.add(StarOSAgent.DEFAULT_WORKER_GROUP_ID);
-            collectWarehouseWorkerGroupIds(state.getWarehouseMgr(), liveGroupIds);
+            collectWarehouseWorkerGroupIds(warehouseMgr, liveGroupIds);
 
             Set<Long> orphanGroupIds = new HashSet<>();
             for (WorkerGroupDetailInfo group : allGroups) {

@@ -87,6 +87,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -106,6 +107,7 @@ public class MultiWarehouseManager extends WarehouseManager {
     private final Object ddlLock = new Object();
     private final ConcurrentHashMap<Long, Long> tableIdToWarehouseId = new ConcurrentHashMap<>();
     private final AtomicLong lastBackgroundWarnMs = new AtomicLong(0L);
+    private final AtomicInteger activeCreateCount = new AtomicInteger(0);
 
     /**
      * Single public no-arg constructor for {@code ExtensionManager} DI instantiation.
@@ -113,6 +115,11 @@ public class MultiWarehouseManager extends WarehouseManager {
      */
     public MultiWarehouseManager() {
         super(new MultiWarehouseComputeResourceProvider(), new CopyOnWriteArrayList<>());
+    }
+
+    @Override
+    public boolean isWarehouseCreationInProgress() {
+        return activeCreateCount.get() > 0;
     }
 
     @Override
@@ -147,23 +154,29 @@ public class MultiWarehouseManager extends WarehouseManager {
             String size = validatedProps.getOrDefault(
                     WarehousePropertyValidator.PROP_SIZE, WarehousePropertyValidator.DEFAULT_SIZE);
             int replicaNum = parseReplicaNum(validatedProps);
-            long workerGroupId = starOSAgent.createWorkerGroup(size, replicaNum);
-
-            long nowMs = System.currentTimeMillis();
-            ManagedWarehouse wh = ManagedWarehouse.create(
-                    warehouseId, whName, comment, cnGroupId, workerGroupId, validatedProps, nowMs);
-
+            long workerGroupId;
+            activeCreateCount.incrementAndGet();
             try {
-                gsm.getEditLog().logJsonObject(OperationType.OP_CREATE_WAREHOUSE, wh,
-                        obj -> applyCreateWarehouse(obj instanceof Warehouse w ? w : wh));
-            } catch (Throwable t) {
+                workerGroupId = starOSAgent.createWorkerGroup(size, replicaNum);
+
+                long nowMs = System.currentTimeMillis();
+                ManagedWarehouse wh = ManagedWarehouse.create(
+                        warehouseId, whName, comment, cnGroupId, workerGroupId, validatedProps, nowMs);
+
                 try {
-                    starOSAgent.deleteWorkerGroup(workerGroupId);
-                } catch (Throwable cleanupErr) {
-                    LOG.warn("Best-effort cleanup of workerGroup {} failed after CREATE WAREHOUSE '{}' failure",
-                            workerGroupId, whName, cleanupErr);
+                    gsm.getEditLog().logJsonObject(OperationType.OP_CREATE_WAREHOUSE, wh,
+                            obj -> applyCreateWarehouse(obj instanceof Warehouse w ? w : wh));
+                } catch (Throwable t) {
+                    try {
+                        starOSAgent.deleteWorkerGroup(workerGroupId);
+                    } catch (Throwable cleanupErr) {
+                        LOG.warn("Best-effort cleanup of workerGroup {} failed after CREATE WAREHOUSE '{}' failure",
+                                workerGroupId, whName, cleanupErr);
+                    }
+                    throw t;
                 }
-                throw t;
+            } finally {
+                activeCreateCount.decrementAndGet();
             }
             LOG.info("Created warehouse '{}' (id={}, workerGroupId={}, size={}, replicaNum={})",
                     whName, warehouseId, workerGroupId, size, replicaNum);
