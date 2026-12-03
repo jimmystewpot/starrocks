@@ -571,12 +571,32 @@ public class WarehouseManager implements Writable {
     }
 
     /**
+     * Guard token held while attaching a compute node or backend to a warehouse until the node
+     * addition is published via {@code EditLog}, serializing against concurrent {@code DROP WAREHOUSE}.
+     */
+    @FunctionalInterface
+    public interface NodeAttachGuard extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    public static final NodeAttachGuard NO_OP_NODE_ATTACH_GUARD = () -> { };
+
+    /**
      * Returns {@code true} while a {@code CREATE WAREHOUSE} operation is in progress between
      * creating the StarMgr worker group and committing/publishing the warehouse in FE metadata.
      * Used by {@code StarMgrMetaSyncer} to avoid deleting in-flight worker groups as orphans.
      */
     public boolean isWarehouseCreationInProgress() {
         return false;
+    }
+
+    /**
+     * Acquires a shared guard preventing concurrent {@code DROP WAREHOUSE} from removing a warehouse
+     * between node warehouse resolution and {@code EditLog} persistence.
+     */
+    public NodeAttachGuard acquireNodeAttachGuard() {
+        return NO_OP_NODE_ATTACH_GUARD;
     }
 
     public ComputeResourceProvider getComputeResourceProvider() {

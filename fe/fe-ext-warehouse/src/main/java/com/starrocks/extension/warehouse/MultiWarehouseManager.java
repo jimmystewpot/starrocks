@@ -87,8 +87,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 
 /**
@@ -105,6 +107,7 @@ public class MultiWarehouseManager extends WarehouseManager {
     private static final long BACKGROUND_WARN_INTERVAL_MS = 30_000L;
 
     private final Object ddlLock = new Object();
+    private final ReentrantReadWriteLock dropNodeAttachLock = new ReentrantReadWriteLock();
     private final ConcurrentHashMap<Long, Long> tableIdToWarehouseId = new ConcurrentHashMap<>();
     private final AtomicLong lastBackgroundWarnMs = new AtomicLong(0L);
     private final AtomicInteger activeCreateCount = new AtomicInteger(0);
@@ -120,6 +123,17 @@ public class MultiWarehouseManager extends WarehouseManager {
     @Override
     public boolean isWarehouseCreationInProgress() {
         return activeCreateCount.get() > 0;
+    }
+
+    @Override
+    public NodeAttachGuard acquireNodeAttachGuard() {
+        dropNodeAttachLock.readLock().lock();
+        AtomicBoolean released = new AtomicBoolean(false);
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                dropNodeAttachLock.readLock().unlock();
+            }
+        };
     }
 
     @Override
@@ -275,23 +289,26 @@ public class MultiWarehouseManager extends WarehouseManager {
             if (isDefaultWarehouseName(whName)) {
                 throw new DdlException("Cannot drop default_warehouse");
             }
-            Warehouse existing = getWarehouseAllowNull(whName);
-            if (existing == null) {
-                if (stmt.isSetIfExists()) {
-                    return;
-                }
-                throw ddlException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, String.format("name: %s", whName));
-            }
-            if (isDefaultWarehouse(existing)) {
-                throw new DdlException("Cannot drop default_warehouse");
-            }
-
             GlobalStateMgr gsm = GlobalStateMgr.getCurrentState();
-            checkDropDependencies(gsm, existing);
+            Warehouse existing;
+            try (LockCloseable ignored = new LockCloseable(dropNodeAttachLock.writeLock())) {
+                existing = getWarehouseAllowNull(whName);
+                if (existing == null) {
+                    if (stmt.isSetIfExists()) {
+                        return;
+                    }
+                    throw ddlException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, String.format("name: %s", whName));
+                }
+                if (isDefaultWarehouse(existing)) {
+                    throw new DdlException("Cannot drop default_warehouse");
+                }
 
-            DropWarehouseLog dropLog = new DropWarehouseLog(existing.getName());
-            gsm.getEditLog().logJsonObject(OperationType.OP_DROP_WAREHOUSE, dropLog,
-                    obj -> applyDropWarehouse(obj instanceof DropWarehouseLog log ? log : dropLog));
+                checkDropDependencies(gsm, existing);
+
+                DropWarehouseLog dropLog = new DropWarehouseLog(existing.getName());
+                gsm.getEditLog().logJsonObject(OperationType.OP_DROP_WAREHOUSE, dropLog,
+                        obj -> applyDropWarehouse(obj instanceof DropWarehouseLog log ? log : dropLog));
+            }
 
             StarOSAgent starOSAgent = gsm.getStarOSAgent();
             if (starOSAgent != null) {

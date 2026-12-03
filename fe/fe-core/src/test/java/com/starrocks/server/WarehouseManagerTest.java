@@ -699,6 +699,14 @@ public class WarehouseManagerTest {
         }
     }
 
+    @Test
+    public void testAcquireNodeAttachGuardDefaultIsNoOp() {
+        WarehouseManager stockMgr = new WarehouseManager();
+        WarehouseManager.NodeAttachGuard guard = stockMgr.acquireNodeAttachGuard();
+        Assertions.assertSame(WarehouseManager.NO_OP_NODE_ATTACH_GUARD, guard);
+        guard.close();
+    }
+
     private static class MockedWarehouse extends DefaultWarehouse {
         private final boolean isAvailable;
 

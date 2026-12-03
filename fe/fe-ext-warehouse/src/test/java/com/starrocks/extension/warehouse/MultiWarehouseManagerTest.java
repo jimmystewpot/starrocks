@@ -54,6 +54,8 @@ import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.ast.AddBackendClause;
+import com.starrocks.sql.ast.HostPort;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.warehouse.AlterWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.CreateWarehouseStmt;
@@ -76,7 +78,13 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -638,6 +646,165 @@ public class MultiWarehouseManagerTest {
                 new CreateWarehouseStmt(false, "wh_inflight_fail", Map.of(), null)))
                 .isInstanceOf(RuntimeException.class);
         assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+    }
+
+    @Test
+    public void testDropWarehouseSerializesWithInFlightAddComputeNodeAndAddBackend() throws Exception {
+        boolean prevTraceHistorical = Config.enable_trace_historical_node;
+        Config.enable_trace_historical_node = false;
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            manager.createWarehouse(new CreateWarehouseStmt(false, "wh_race_cn", Map.of(), null));
+            ManagedWarehouse whCn = (ManagedWarehouse) manager.getWarehouse("wh_race_cn");
+            long cnWgId = whCn.getPrimaryWorkerGroupId();
+
+            CountDownLatch addCnInEditLog = new CountDownLatch(1);
+            CountDownLatch allowAddCnCommit = new CountDownLatch(1);
+            Mockito.doAnswer(inv -> {
+                addCnInEditLog.countDown();
+                assertThat(allowAddCnCommit.await(5, TimeUnit.SECONDS)).isTrue();
+                Object obj = inv.getArgument(1);
+                WALApplier applier = inv.getArgument(2);
+                if (applier != null) {
+                    applier.apply(obj);
+                }
+                return null;
+            }).when(editLog).logJsonObject(Mockito.eq(OperationType.OP_ADD_COMPUTE_NODE),
+                    Mockito.any(), Mockito.any(WALApplier.class));
+
+            Future<?> addCnFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    systemInfoService.addComputeNode("10.10.0.1", 9050, "wh_race_cn", "")));
+            assertThat(addCnInEditLog.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<?> dropCnFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    manager.dropWarehouse(new DropWarehouseStmt(false, "wh_race_cn"))));
+            assertThatThrownBy(() -> dropCnFuture.get(150, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+
+            allowAddCnCommit.countDown();
+            addCnFuture.get(5, TimeUnit.SECONDS);
+
+            assertThatThrownBy(() -> dropCnFuture.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(DdlException.class)
+                    .hasRootCauseMessage("Cannot drop warehouse 'wh_race_cn' because it is still referenced by: "
+                            + "1 compute node(s)");
+            assertThat(manager.warehouseExists("wh_race_cn")).isTrue();
+            Mockito.verify(starOSAgent, Mockito.never()).deleteWorkerGroup(cnWgId);
+
+            // Same serialization for ADD BACKEND.
+            manager.createWarehouse(new CreateWarehouseStmt(false, "wh_race_be", Map.of(), null));
+            ManagedWarehouse whBe = (ManagedWarehouse) manager.getWarehouse("wh_race_be");
+            long beWgId = whBe.getPrimaryWorkerGroupId();
+
+            CountDownLatch addBeInEditLog = new CountDownLatch(1);
+            CountDownLatch allowAddBeCommit = new CountDownLatch(1);
+            Mockito.doAnswer(inv -> {
+                addBeInEditLog.countDown();
+                assertThat(allowAddBeCommit.await(5, TimeUnit.SECONDS)).isTrue();
+                Object obj = inv.getArgument(1);
+                WALApplier applier = inv.getArgument(2);
+                if (applier != null) {
+                    applier.apply(obj);
+                }
+                return null;
+            }).when(editLog).logJsonObject(Mockito.eq(OperationType.OP_ADD_BACKEND_V2),
+                    Mockito.any(), Mockito.any(WALApplier.class));
+
+            AddBackendClause beClause = new AddBackendClause(List.of("10.10.0.2:9050"), "wh_race_be");
+            beClause.getHostPortPairs().add(new HostPort("10.10.0.2", 9050));
+            Future<?> addBeFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    systemInfoService.addBackends(beClause)));
+            assertThat(addBeInEditLog.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<?> dropBeFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    manager.dropWarehouse(new DropWarehouseStmt(false, "wh_race_be"))));
+            assertThatThrownBy(() -> dropBeFuture.get(150, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+
+            allowAddBeCommit.countDown();
+            addBeFuture.get(5, TimeUnit.SECONDS);
+
+            assertThatThrownBy(() -> dropBeFuture.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(DdlException.class)
+                    .hasRootCauseMessage("Cannot drop warehouse 'wh_race_be' because it is still referenced by: "
+                            + "1 backend(s)");
+            assertThat(manager.warehouseExists("wh_race_be")).isTrue();
+            Mockito.verify(starOSAgent, Mockito.never()).deleteWorkerGroup(beWgId);
+        } finally {
+            executor.shutdownNow();
+            Config.enable_trace_historical_node = prevTraceHistorical;
+        }
+    }
+
+    @Test
+    public void testAddComputeNodeSerializesWithInFlightDropWarehouse() throws Exception {
+        boolean prevTraceHistorical = Config.enable_trace_historical_node;
+        Config.enable_trace_historical_node = false;
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            manager.createWarehouse(new CreateWarehouseStmt(false, "wh_drop_first", Map.of(), null));
+            long droppedWhId = manager.getWarehouse("wh_drop_first").getId();
+
+            CountDownLatch dropInEditLog = new CountDownLatch(1);
+            CountDownLatch allowDropCommit = new CountDownLatch(1);
+            Mockito.doAnswer(inv -> {
+                dropInEditLog.countDown();
+                assertThat(allowDropCommit.await(5, TimeUnit.SECONDS)).isTrue();
+                Object obj = inv.getArgument(1);
+                WALApplier applier = inv.getArgument(2);
+                if (applier != null) {
+                    applier.apply(obj);
+                }
+                return null;
+            }).when(editLog).logJsonObject(Mockito.eq(OperationType.OP_DROP_WAREHOUSE),
+                    Mockito.any(), Mockito.any(WALApplier.class));
+
+            Future<?> dropFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    manager.dropWarehouse(new DropWarehouseStmt(false, "wh_drop_first"))));
+            assertThat(dropInEditLog.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<?> addFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    systemInfoService.addComputeNode("10.10.0.3", 9050, "wh_drop_first", "")));
+            assertThatThrownBy(() -> addFuture.get(150, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+
+            allowDropCommit.countDown();
+            dropFuture.get(5, TimeUnit.SECONDS);
+
+            assertThatThrownBy(() -> addFuture.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(DdlException.class)
+                    .satisfies(t -> assertThat(t.getCause().getMessage())
+                            .contains("wh_drop_first")
+                            .contains("not exist"));
+            assertThat(manager.warehouseExists("wh_drop_first")).isFalse();
+            assertThat(systemInfoService.getComputeNodes().stream()
+                    .filter(cn -> cn.getWarehouseId() == droppedWhId)
+                    .count()).isZero();
+        } finally {
+            executor.shutdownNow();
+            Config.enable_trace_historical_node = prevTraceHistorical;
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingAction {
+        void run() throws Exception;
+    }
+
+    private Void runWithThreadStatics(ThrowingAction action) throws Exception {
+        try (MockedStatic<GlobalStateMgr> tGsm = Mockito.mockStatic(GlobalStateMgr.class);
+                MockedStatic<RunMode> tRunMode = Mockito.mockStatic(RunMode.class)) {
+            tGsm.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+            tGsm.when(GlobalStateMgr::isCheckpointThread).thenReturn(false);
+            tRunMode.when(RunMode::isSharedDataMode).thenAnswer(inv -> sharedDataMode.get());
+            tRunMode.when(RunMode::getCurrentRunMode)
+                    .thenAnswer(inv -> sharedDataMode.get() ? RunMode.SHARED_DATA : RunMode.SHARED_NOTHING);
+            action.run();
+            return null;
+        }
     }
 
     private static class TestRoutineLoadJob extends KafkaRoutineLoadJob {
