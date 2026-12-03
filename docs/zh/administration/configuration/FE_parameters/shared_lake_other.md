@@ -781,6 +781,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: No
 - 描述: 仅适用于存算分离模式。是否通过 Warehouse 扩展模块（`starrocks-warehouse-ext`）启用多 Warehouse 支持。设置为 `false` 时，StarRocks 按默认的单 Warehouse 行为运行。设置为 `true` 时，FE 在启动时注册多 Warehouse 管理、按 Warehouse 隔离的查询队列以及元数据持久化组件；若扩展初始化失败，FE 会快速失败退出。修改该参数后需要重启 FE 才能生效。
   - **集群一致性要求**：在创建非默认 Warehouse 或回放多 Warehouse 元数据之前，请确保集群中所有 FE（Leader、Follower 和 Observer）上的 `enable_multi_warehouse` 配置保持一致。
+  - **表级 Warehouse 亲和性持久化**：用于 Compaction 和表级后台任务路由的表级 Warehouse 亲和性映射仅随 FE 元数据 Checkpoint 持久化，不会在每次写入时记录 EditLog。如果两次 Checkpoint 之间发生 FE 切主，自上次 Checkpoint 后新写入表的亲和性会回退到 `default_warehouse`（或已配置的 `lake_compaction_warehouse` / `lake_background_warehouse`），直至再次写入该表。
   - **回退说明**：如果元数据镜像中仍包含已持久化的多 Warehouse 元数据（非默认 Warehouse 或表级 Warehouse 亲和性记录），以 `enable_multi_warehouse = false` 启动 FE 会直接报错退出，而不会静默忽略这些元数据。如需将此项改回 `false`，请先删除所有非默认 Warehouse（`DROP WAREHOUSE`），并等待或触发一次元数据 Checkpoint 以确保镜像中不再写入非默认 Warehouse 元数据块，随后再在所有 FE 的 `fe.conf` 中将该项设为 `false` 并重启 FE。
 - 引入版本: -
 
@@ -806,7 +807,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。控制 Leader FE 上的 `StarMgrMetaSyncer` 在发现孤立的 StarMgr Worker Group（StarMgr 中除默认 Worker Group `0` 以外、且不属于任何存活 FE Warehouse 的 Worker Group）且其持续时间达到 `warehouse_orphan_worker_group_clean_delay_sec` 秒后的处理方式。有效值（不区分大小写）：
   - `OFF`：关闭孤立 Worker Group 检查，并清空已记录的首次发现时间戳。
   - `LOG`（默认）：打印包含孤立 Worker Group ID 及其存在时长的告警日志，不执行删除。
-  - `DELETE`：从 StarMgr 中删除该孤立 Worker Group，并在删除成功后递增指标 `starmgr_meta_sync_worker_group_deletion_total`。
+  - `DELETE`：从 StarMgr 中删除该孤立 Worker Group，并在删除成功后递增指标 `starmgr_meta_sync_worker_group_deletion_total`。在 StarMgr 中，Shard Group 归属于 Service 而非某个 Worker Group，因此 `deleteWorkerGroup` 只会直接删除该 Worker Group 及其 Worker 成员关系（不会因 Shard Group 而拒绝删除，也不会删除表或 Shard 数据）。防止误删的保护机制由 FE 排除默认 Worker Group（`0`）及所有存活 FE Warehouse 的 Worker Group，并配合 `warehouse_orphan_worker_group_clean_delay_sec` 宽限期共同提供。
   未识别的取值会打印告警日志并跳过处理。当 `enable_multi_warehouse` 为 `false` 时不生效。
 - 引入版本: -
 

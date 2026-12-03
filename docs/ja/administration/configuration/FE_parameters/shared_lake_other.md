@@ -781,6 +781,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 変更可能：No
 - 説明：共有データモード専用。Warehouse 拡張モジュール（`starrocks-warehouse-ext`）によるマルチ Warehouse サポートを有効にするかどうか。`false` の場合、StarRocks はデフォルトの単一 Warehouse として動作します。`true` の場合、FE は起動時にマルチ Warehouse 管理、Warehouse ごとのクエリキュー、およびメタデータ永続化を登録し、拡張機能の初期化に失敗すると起動時に即座に失敗します。この項目を変更した後は FE の再起動が必要です。
   - **クラスター全体の一貫性**：デフォルト以外の Warehouse を作成したりマルチ Warehouse メタデータをリプレイしたりする前に、クラスター内のすべての FE（Leader、Follower、Observer）で `enable_multi_warehouse` の設定を一致させてください。
+  - **テーブル単位の Warehouse アフィニティ永続化**：コンパクションおよびテーブル単位のバックグラウンドタスクのルーティングヒントとして使用するテーブルごとの Warehouse アフィニティは、書き込みごとに EditLog へ記録されるのではなく、FE のメタデータチェックポイント時に永続化されます。チェックポイント間で FE リーダーのフェイルオーバーが発生した場合、直前のチェックポイント以降にロードされたテーブルのアフィニティは、再度ロードされるまで `default_warehouse`（または設定済みの `lake_compaction_warehouse` / `lake_background_warehouse`）へフォールバックします。
   - **ロールバック時の注意**：永続化されたマルチ Warehouse メタデータ（デフォルト以外の Warehouse またはテーブル単位の Warehouse アフィニティ情報）がメタデータイメージに残っている状態で `enable_multi_warehouse = false` として FE を起動すると、メタデータを黙って無視するのではなくエラーで即座に起動を失敗させます。`false` に戻す場合は、事前にデフォルト以外のすべての Warehouse を削除（`DROP WAREHOUSE`）し、メタデータチェックポイントの完了を待つか手動実行して非デフォルト Warehouse のメタデータブロックがイメージに書き込まれない状態にしてから、全 FE の `fe.conf` を更新して再起動してください。
 - 導入時期：-
 
@@ -806,7 +807,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。Leader FE 上の `StarMgrMetaSyncer` が、孤立した StarMgr ワーカーグループ（StarMgr 上に存在し、デフォルトのワーカーグループ `0` ではなく、かつ稼働中のどの FE Warehouse にも属していないワーカーグループ）を検出してから `warehouse_orphan_worker_group_clean_delay_sec` 秒以上経過した際の処理動作を制御します。有効な値（大文字・小文字を区別しない）：
   - `OFF`：孤立ワーカーグループのチェックを無効にし、保持している初回検出タイムスタンプをクリアします。
   - `LOG`（デフォルト）：ワーカーグループを削除せず、孤立ワーカーグループ ID と経過時間を含む警告ログを出力します。
-  - `DELETE`：StarMgr から孤立ワーカーグループを削除し、成功時に `starmgr_meta_sync_worker_group_deletion_total` メトリクスをインクリメントします。
+  - `DELETE`：StarMgr から孤立ワーカーグループを削除し、成功時に `starmgr_meta_sync_worker_group_deletion_total` メトリクスをインクリメントします。StarMgr ではシャードグループはワーカーグループではなくサービスに属するため、`deleteWorkerGroup` はワーカーグループとそのワーカー所属情報のみを直接削除します（シャードグループを理由に削除を拒否することはなく、テーブルやシャードデータを削除することもありません）。誤削除に対する安全性は、FE がデフォルトのワーカーグループ（`0`）および稼働中のすべての FE Warehouse のワーカーグループを保護することと、`warehouse_orphan_worker_group_clean_delay_sec` の猶予期間によって担保されます。
   認識できない値が指定された場合は警告ログを出力して処理をスキップします。`enable_multi_warehouse` が `false` の場合は無効です。
 - 導入時期：-
 
