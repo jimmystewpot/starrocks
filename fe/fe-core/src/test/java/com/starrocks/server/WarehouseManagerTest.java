@@ -679,6 +679,26 @@ public class WarehouseManagerTest {
         Assertions.assertNotNull(mgr.getWarehouse(WarehouseManager.DEFAULT_WAREHOUSE_NAME));
     }
 
+    @Test
+    public void testInitDefaultWarehouseFailsFastWhenMultiWarehouseEnabledWithoutExtension() {
+        boolean savedEnable = Config.enable_multi_warehouse;
+        try {
+            Config.enable_multi_warehouse = true;
+            WarehouseManager stockMgr = new WarehouseManager();
+            Error err = Assertions.assertThrows(Error.class, stockMgr::initDefaultWarehouse);
+            Assertions.assertTrue(err.getMessage().contains("starrocks-warehouse-ext.jar"),
+                    () -> "Unexpected error message: " + err.getMessage());
+
+            // Subclass (representing extension WarehouseManager) must still initialize cleanly.
+            WarehouseManager subclassMgr = new WarehouseManager() {
+            };
+            subclassMgr.initDefaultWarehouse();
+            Assertions.assertTrue(subclassMgr.warehouseExists(WarehouseManager.DEFAULT_WAREHOUSE_ID));
+        } finally {
+            Config.enable_multi_warehouse = savedEnable;
+        }
+    }
+
     private static class MockedWarehouse extends DefaultWarehouse {
         private final boolean isAvailable;
 

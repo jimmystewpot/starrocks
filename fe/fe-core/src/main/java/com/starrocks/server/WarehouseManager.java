@@ -93,6 +93,10 @@ public class WarehouseManager implements Writable {
     }
 
     public void initDefaultWarehouse() {
+        if (Config.enable_multi_warehouse && this.getClass() == WarehouseManager.class) {
+            throw new Error("Config.enable_multi_warehouse=true requires the multi-warehouse extension "
+                    + "(starrocks-warehouse-ext.jar) in ext_dir, but stock WarehouseManager was loaded");
+        }
         // gen a default warehouse
         // Be sure to make this initialization idempotent, the upper level may invoke it multiple times without
         // knowing it is initialized or not.

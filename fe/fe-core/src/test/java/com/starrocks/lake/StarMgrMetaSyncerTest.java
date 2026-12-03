@@ -2750,4 +2750,64 @@ public class StarMgrMetaSyncerTest {
             Config.warehouse_orphan_worker_group_clean_delay_sec = savedDelay;
         }
     }
+
+    @Test
+    public void testDeleteUnusedWorkerPreservesWorkerWhenMultipleNodesShareStarletAddr() {
+        // Two FE records (e.g. a Backend and a ComputeNode on different heartbeat ports)
+        // sharing the same host:starletPort across groups 100 and 200 must not cause either
+        // group's worker to be evicted as misplaced.
+        Backend be = new Backend(11L, "10.0.0.88", 9050);
+        be.setStarletPort(9070);
+        be.setWorkerGroupId(100L);
+
+        ComputeNode cn = new ComputeNode(12L, "10.0.0.88", 9051);
+        cn.setStarletPort(9070);
+        cn.setWorkerGroupId(200L);
+
+        MockedWarehouseManager whMgr = new MockedWarehouseManager();
+        whMgr.addWarehouse(new TestWarehouse(1L, "wh_a", Lists.newArrayList(100L)));
+        whMgr.addWarehouse(new TestWarehouse(2L, "wh_b", Lists.newArrayList(200L)));
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return whMgr;
+            }
+        };
+
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public List<Backend> getBackends() {
+                return Lists.newArrayList(be);
+            }
+
+            @Mock
+            public List<ComputeNode> getComputeNodes() {
+                return Lists.newArrayList(cn);
+            }
+        };
+
+        List<String> removedCalls = new ArrayList<>();
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                if (workerGroupId == 100L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(801L).setIpPort("10.0.0.88:9070").build());
+                } else if (workerGroupId == 200L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(802L).setIpPort("10.0.0.88:9070").build());
+                }
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public void removeWorkerById(long workerId, long workerGroupId, String ipPort) {
+                removedCalls.add(workerId + ":" + workerGroupId + ":" + ipPort);
+            }
+        };
+
+        Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorker());
+        Assertions.assertTrue(removedCalls.isEmpty(), () -> "Unexpected removals: " + removedCalls);
+    }
 }
