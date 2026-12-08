@@ -32,7 +32,8 @@ static void BM_DDSketchAdd(benchmark::State& state) {
     for (auto _ : state) {
         DDSketch sketch(0.01);
         for (double v : values) {
-            sketch.add(v);
+            auto st = sketch.add(v);
+            benchmark::DoNotOptimize(st);
         }
         benchmark::DoNotOptimize(sketch.quantile(0.5));
         benchmark::DoNotOptimize(sketch.quantile(0.99));
@@ -44,7 +45,8 @@ static void BM_DDSketchMergeSingleton(benchmark::State& state) {
     std::vector<DDSketch> inputs(1024);
     for (size_t i = 0; i < inputs.size(); ++i) {
         inputs[i].reinit(0.01);
-        inputs[i].add(static_cast<double>((i * 7919) % 100003) + 0.1);
+        auto st = inputs[i].add(static_cast<double>((i * 7919) % 100003) + 0.1);
+        benchmark::DoNotOptimize(st);
     }
 
     const int64_t num_merges = state.range(0);
@@ -63,7 +65,8 @@ static void BM_DDSketchMergeSingleton(benchmark::State& state) {
 static void BM_DDSketchSerializeRoundTrip(benchmark::State& state) {
     DDSketch sketch(0.01);
     for (int i = 0; i < 10000; ++i) {
-        sketch.add(static_cast<double>((i * 7919) % 100003) + 0.1);
+        auto st = sketch.add(static_cast<double>((i * 7919) % 100003) + 0.1);
+        benchmark::DoNotOptimize(st);
     }
     std::vector<uint8_t> buf(sketch.serialize_size());
 
