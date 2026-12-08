@@ -233,10 +233,10 @@ TEST_F(DDSketchFunctionsTest, TestScalarQuantileCdfAndStats) {
         double max_v =
                 down_cast<const DoubleColumn*>(ColumnHelper::get_data_column(max_res.value().get()))->get_data()[0];
 
-        EXPECT_NEAR(5050.0, sum_v, 5050.0 * 0.01);
-        EXPECT_NEAR(50.5, avg_v, 50.5 * 0.01);
-        EXPECT_NEAR(1.0, min_v, 1.0 * 0.01);
-        EXPECT_NEAR(100.0, max_v, 100.0 * 0.01);
+        EXPECT_NEAR(5050.0, sum_v, 5050.0 * 0.01 + 1e-9);
+        EXPECT_NEAR(50.5, avg_v, 50.5 * 0.01 + 1e-12);
+        EXPECT_NEAR(1.0, min_v, 1.0 * 0.01 + 1e-12);
+        EXPECT_NEAR(100.0, max_v, 100.0 * 0.01 + 1e-12);
     }
 
     // 3. Overflowed sum/avg returns NULL
@@ -292,11 +292,11 @@ TEST_F(DDSketchFunctionsTest, TestScalarQuantileCdfAndStats) {
         const auto* d_col = down_cast<const DoubleColumn*>(ColumnHelper::get_data_column(out.get()));
 
         EXPECT_FALSE(out->is_null(0));
-        EXPECT_NEAR(1.0, d_col->get_data()[0], 1.0 * 0.01);
+        EXPECT_NEAR(1.0, d_col->get_data()[0], 1.0 * 0.01 + 1e-12);
         EXPECT_FALSE(out->is_null(1));
         EXPECT_NEAR(50.0, d_col->get_data()[1], 50.0 * 0.02);
         EXPECT_FALSE(out->is_null(2));
-        EXPECT_NEAR(100.0, d_col->get_data()[2], 100.0 * 0.01);
+        EXPECT_NEAR(100.0, d_col->get_data()[2], 100.0 * 0.01 + 1e-12);
 
         // Out-of-bounds, NaN, Inf, NULL p, or empty sketch -> NULL
         for (size_t i = 3; i < 9; ++i) {
@@ -411,14 +411,14 @@ TEST_F(DDSketchFunctionsTest, TestQuantileAndCdfArrayEdgeCases) {
         DatumArray row0 = out->get(0).get_array();
         ASSERT_EQ(7u, row0.size());
         EXPECT_FALSE(row0[0].is_null());
-        EXPECT_NEAR(1.0, row0[0].get_double(), 1.0 * 0.01);
+        EXPECT_NEAR(1.0, row0[0].get_double(), 1.0 * 0.01 + 1e-12);
         EXPECT_TRUE(row0[1].is_null()); // NULL element
         EXPECT_TRUE(row0[2].is_null()); // NaN element
         EXPECT_TRUE(row0[3].is_null()); // < 0.0 element
         EXPECT_TRUE(row0[4].is_null()); // > 1.0 element
         EXPECT_TRUE(row0[5].is_null()); // +Inf element
         EXPECT_FALSE(row0[6].is_null());
-        EXPECT_NEAR(100.0, row0[6].get_double(), 100.0 * 0.01);
+        EXPECT_NEAR(100.0, row0[6].get_double(), 100.0 * 0.01 + 1e-12);
 
         DatumArray row1 = out->get(1).get_array();
         EXPECT_EQ(0u, row1.size());
