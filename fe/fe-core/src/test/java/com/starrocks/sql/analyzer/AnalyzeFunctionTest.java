@@ -14,23 +14,34 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.expression.AnalyticExpr;
+import com.starrocks.sql.ast.expression.CastExpr;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.FunctionParams;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.common.StarRocksPlannerException;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.rule.transformation.materialization.equivalent.DDSketchRewriteEquivalent;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
+import com.starrocks.type.VarbinaryType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
@@ -1227,5 +1238,61 @@ public class AnalyzeFunctionTest {
         } finally {
             getConnectContext().getSessionVariable().setNewPlanerAggStage(prevStage);
         }
+    }
+
+    @Test
+    public void testDDSketchFoldableConstantsAndNarrowingCasts() throws Exception {
+        // 1. Foldable constant expressions must be accepted by FunctionAnalyzer and validated by TypeChecker
+        analyzeSuccess("select ddsketch_accumulate(v1, 1.0 / 100.0) from t0");
+        analyzeSuccess("select ddsketch_accumulate_weighted(v1, v2, 1.0 / 100.0) from t0");
+        analyzeSuccess("select ddsketch_percentile(v1, 99.0 / 100.0) from t0");
+        analyzeSuccess("select ddsketch_percentile(v1, 99.0 / 100.0, 1.0 / 100.0) from t0");
+        analyzeSuccess("select ddsketch_percentile(v1, [50.0 / 100.0, 99.0 / 100.0], 1.0 / 100.0) from t0");
+        analyzeSuccess("select ddsketch_percentile_weighted(v1, v2, 99.0 / 100.0, 1.0 / 100.0) from t0");
+
+        UtFrameUtils.getFragmentPlan(getConnectContext(),
+                "select ddsketch_accumulate(v1, 1.0 / 100.0) from t0");
+        UtFrameUtils.getFragmentPlan(getConnectContext(),
+                "select ddsketch_percentile(v1, 99.0 / 100.0, 1.0 / 100.0) from t0");
+        UtFrameUtils.getFragmentPlan(getConnectContext(),
+                "select ddsketch_percentile(v1, [50.0 / 100.0, 99.0 / 100.0], 1.0 / 100.0) from t0");
+
+        // Out-of-range folded constant must be rejected by TypeChecker
+        Assertions.assertThrows(StarRocksPlannerException.class, () -> UtFrameUtils.getFragmentPlan(
+                getConnectContext(), "select ddsketch_accumulate(v1, 1.0 / 2000.0) from t0"));
+        Assertions.assertThrows(StarRocksPlannerException.class, () -> UtFrameUtils.getFragmentPlan(
+                getConnectContext(), "select ddsketch_percentile(v1, 150.0 / 100.0) from t0"));
+
+        // 2. Narrowing/value-changing casts must NOT be blindly unwrapped in FunctionAnalyzer
+        // CAST(1.9 AS INT) evaluates to 1 (valid quantile in [0, 1]), NOT 1.9!
+        analyzeSuccess("select ddsketch_percentile(v1, CAST(1.9 AS INT)) from t0");
+        // Widening lossless casts still fold and plan cleanly
+        UtFrameUtils.getFragmentPlan(getConnectContext(),
+                "select ddsketch_percentile(v1, CAST(1 AS DOUBLE)) from t0");
+        UtFrameUtils.getFragmentPlan(getConnectContext(),
+                "select ddsketch_accumulate(v1, CAST(0.01 AS DOUBLE)) from t0");
+
+        // CAST(0.5 AS INT) evaluates to 0 (invalid relative_accuracy), NOT 0.5!
+        CastExpr cast05ToInt = new CastExpr(IntegerType.INT, new FloatLiteral(0.5));
+        Assertions.assertTrue(FunctionAnalyzer.extractDoubleValue(cast05ToInt).isEmpty());
+        Assertions.assertThrows(StarRocksPlannerException.class, () -> UtFrameUtils.getFragmentPlan(
+                getConnectContext(), "select ddsketch_accumulate(v1, CAST(0.5 AS INT)) from t0"));
+
+        // 3. Narrowing casts must NOT be blindly unwrapped in DDSketchRewriteEquivalent
+        Function accFn = ExprUtils.getBuiltinFunction(FunctionSet.DDSKETCH_ACCUMULATE,
+                new Type[] {FloatType.DOUBLE, FloatType.DOUBLE}, Function.CompareMode.IS_IDENTICAL);
+        Assertions.assertNotNull(accFn);
+        ColumnRefOperator colRef = new ColumnRefOperator(1, FloatType.DOUBLE, "v1", true);
+        CastOperator narrowingAlpha = new CastOperator(FloatType.DOUBLE,
+                new CastOperator(IntegerType.INT, ConstantOperator.createDouble(0.5)));
+        CallOperator accWithNarrowingAlpha = new CallOperator(FunctionSet.DDSKETCH_ACCUMULATE,
+                VarbinaryType.VARBINARY, Arrays.asList(colRef, narrowingAlpha), accFn);
+        Assertions.assertNull(DDSketchRewriteEquivalent.INSTANCE.prepare(accWithNarrowingAlpha));
+
+        // Widening cast (INT -> DOUBLE or DECIMAL -> DOUBLE) still works in DDSketchRewriteEquivalent
+        CastOperator wideningAlpha = new CastOperator(FloatType.DOUBLE, ConstantOperator.createDouble(0.02));
+        CallOperator accWithWideningAlpha = new CallOperator(FunctionSet.DDSKETCH_ACCUMULATE,
+                VarbinaryType.VARBINARY, Arrays.asList(colRef, wideningAlpha), accFn);
+        Assertions.assertNotNull(DDSketchRewriteEquivalent.INSTANCE.prepare(accWithWideningAlpha));
     }
 }

@@ -70,9 +70,29 @@ public class DDSketchRewriteEquivalent extends IAggregateRewriteEquivalent {
         return op;
     }
 
+    private static boolean isLosslessNumericCast(Type sourceType, Type targetType) {
+        if (sourceType == null || targetType == null || !sourceType.isNumericType() || !targetType.isNumericType()) {
+            return false;
+        }
+        if (sourceType.equals(targetType)) {
+            return true;
+        }
+        if (targetType.isDouble()) {
+            return true;
+        }
+        if (targetType.isFixedPointType() && sourceType.isFixedPointType()) {
+            return targetType.getTypeSize() >= sourceType.getTypeSize();
+        }
+        return false;
+    }
+
     private static Optional<Double> extractRelativeAccuracy(ScalarOperator op) {
         while (op instanceof CastOperator) {
-            op = op.getChild(0);
+            ScalarOperator child = op.getChild(0);
+            if (!isLosslessNumericCast(child.getType(), op.getType())) {
+                return Optional.empty();
+            }
+            op = child;
         }
         if (op instanceof ConstantOperator) {
             ConstantOperator constOp = (ConstantOperator) op;

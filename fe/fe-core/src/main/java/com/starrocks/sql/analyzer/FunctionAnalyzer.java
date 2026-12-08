@@ -1011,12 +1011,42 @@ public class FunctionAnalyzer {
         }
     }
 
-    private static Optional<Double> extractDoubleValue(Expr expr) {
+    private static boolean isLosslessNumericCast(Type sourceType, Type targetType) {
+        if (sourceType == null || targetType == null || !sourceType.isNumericType() || !targetType.isNumericType()) {
+            return false;
+        }
+        if (sourceType.equals(targetType)) {
+            return true;
+        }
+        if (targetType.isDouble()) {
+            return true;
+        }
+        if (targetType.isFixedPointType() && sourceType.isFixedPointType()) {
+            return targetType.getTypeSize() >= sourceType.getTypeSize();
+        }
+        return false;
+    }
+
+    private static boolean isNullLiteral(Expr expr) {
+        if (expr instanceof UserVariableExpr) {
+            return isNullLiteral(((UserVariableExpr) expr).getValue());
+        }
+        if (expr instanceof CastExpr) {
+            return isNullLiteral(expr.getChild(0));
+        }
+        return expr instanceof NullLiteral;
+    }
+
+    static Optional<Double> extractDoubleValue(Expr expr) {
         if (expr instanceof UserVariableExpr) {
             expr = ((UserVariableExpr) expr).getValue();
         }
-        if (expr instanceof CastExpr && expr.getType().isNumericType()) {
-            return extractDoubleValue(expr.getChild(0));
+        if (expr instanceof CastExpr) {
+            Expr child = expr.getChild(0);
+            if (!isLosslessNumericCast(child.getType(), expr.getType())) {
+                return Optional.empty();
+            }
+            return extractDoubleValue(child);
         }
         if (expr instanceof LiteralExpr && !(expr instanceof NullLiteral) && expr.getType().isNumericType()) {
             double value = ((LiteralExpr) expr).getDoubleValue();
@@ -1032,14 +1062,22 @@ public class FunctionAnalyzer {
             return unwrapArrayExpr(((UserVariableExpr) expr).getValue());
         }
         if (expr instanceof CastExpr && expr.getType().isArrayType()) {
-            return unwrapArrayExpr(expr.getChild(0));
+            Expr child = expr.getChild(0);
+            if (child.getType().isArrayType() &&
+                    isLosslessNumericCast(((ArrayType) child.getType()).getItemType(),
+                            ((ArrayType) expr.getType()).getItemType())) {
+                return unwrapArrayExpr(child);
+            }
         }
         return expr;
     }
 
     private static void validateDDSketchRelativeAccuracy(Expr accuracyExpr, NodePosition pos) {
+        if (!accuracyExpr.isConstant() || !accuracyExpr.getType().isNumericType() || isNullLiteral(accuracyExpr)) {
+            throw new SemanticException("ddsketch relative_accuracy must be a constant in [0.001, 0.5]", pos);
+        }
         Optional<Double> alpha = extractDoubleValue(accuracyExpr);
-        if (!alpha.isPresent() || alpha.get() < 0.001 || alpha.get() > 0.5) {
+        if (alpha.isPresent() && (alpha.get() < 0.001 || alpha.get() > 0.5)) {
             throw new SemanticException("ddsketch relative_accuracy must be a constant in [0.001, 0.5]", pos);
         }
     }
@@ -1049,24 +1087,44 @@ public class FunctionAnalyzer {
         validatePercentileParameter(percentileExpr, paramPosition, functionName, pos);
         if (percentileExpr.getType().isArrayType()) {
             Expr unwrapped = unwrapArrayExpr(percentileExpr);
-            if (!(unwrapped instanceof ArrayExpr) || unwrapped.getChildren().isEmpty() || !percentileExpr.isConstant()) {
+            if (!percentileExpr.isConstant() || isNullLiteral(unwrapped)) {
                 throw new SemanticException(
                         String.format("%s requires the %s parameter (percentile) to be a non-empty constant array",
                                 functionName, paramPosition),
                         pos);
             }
-            for (int i = 0; i < unwrapped.getChildren().size(); i++) {
-                Optional<Double> p = extractDoubleValue(unwrapped.getChild(i));
-                if (!p.isPresent() || p.get() < 0.0 || p.get() > 1.0) {
+            if (unwrapped instanceof ArrayExpr) {
+                if (unwrapped.getChildren().isEmpty()) {
                     throw new SemanticException(
-                            String.format("%s percentile array element[%d] must be between 0 and 1",
-                                    functionName, i),
+                            String.format("%s requires the %s parameter (percentile) to be a non-empty constant array",
+                                    functionName, paramPosition),
                             pos);
+                }
+                for (int i = 0; i < unwrapped.getChildren().size(); i++) {
+                    Expr elem = unwrapped.getChild(i);
+                    if (isNullLiteral(elem)) {
+                        throw new SemanticException(
+                                String.format("%s percentile array element[%d] must be between 0 and 1",
+                                        functionName, i),
+                                pos);
+                    }
+                    Optional<Double> p = extractDoubleValue(elem);
+                    if (p.isPresent() && (p.get() < 0.0 || p.get() > 1.0)) {
+                        throw new SemanticException(
+                                String.format("%s percentile array element[%d] must be between 0 and 1",
+                                        functionName, i),
+                                pos);
+                    }
                 }
             }
         } else {
+            if (!percentileExpr.isConstant() || isNullLiteral(percentileExpr)) {
+                throw new SemanticException(
+                        String.format("%s percentile parameter must be between 0 and 1", functionName),
+                        pos);
+            }
             Optional<Double> p = extractDoubleValue(percentileExpr);
-            if (!p.isPresent() || p.get() < 0.0 || p.get() > 1.0) {
+            if (p.isPresent() && (p.get() < 0.0 || p.get() > 1.0)) {
                 throw new SemanticException(
                         String.format("%s percentile parameter must be between 0 and 1", functionName),
                         pos);
