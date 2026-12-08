@@ -11,8 +11,8 @@ Scalar pairwise union of two serialized Datadog DDSketch payloads (`VARBINARY`).
 For an aggregate union across rows in a table or group, use [`ddsketch_combine`](../aggregate-functions/ddsketch_combine.md).
 
 :::note
-- Both input sketches must have compatible `IndexMapping` parameters (`gamma` / `relative_accuracy` in `[0.001, 0.5]`, default `0.01`, and `index_offset`). Merging two sketches with mismatched `relative_accuracy` (including an empty sketch created with a different accuracy via `ddsketch_empty(0.02)`) returns an error in either argument order.
-- The merged sketch enforces a fixed maximum capacity of `max_bins = 2048` per positive or negative store via deterministic lowest-bin collapsing.
+- Both input sketches must have compatible `IndexMapping` parameters (`gamma` / `relative_accuracy` in `[0.001, 0.5]`, default `0.01`, `index_offset`, and `interpolation` mode: `NONE` logarithmic or `CUBIC`). Merging two sketches with incompatible mappings (including an empty sketch created with a different accuracy via `ddsketch_empty(0.02)`, or mixing `NONE` and `CUBIC` sketches) returns an error in either argument order.
+- The merged sketch enforces a canonical per-store `max_bins` capacity (`2048` for `relative_accuracy >= 0.01`, scaling up to `20480` at `0.001`, capped at `32768`, covering a dynamic range of roughly $6 \times 10^{17}$) via deterministic lowest-bin collapsing; the relative-error guarantee applies to non-collapsed bins.
 - Returns `NULL` if either `sketch_a` or `sketch_b` is `NULL`.
 :::
 

@@ -11,7 +11,7 @@ products: [oss, enterprise, cloud, anywhere]
 序列化的 `VARBINARY` 负载采用 Datadog 标准 `ddsketch.proto` 线上格式（对数 `IndexMapping`、`Interpolation::NONE` 以及连续稠密桶计数），可嵌套在 `ARRAY<VARBINARY>`、`MAP<VARCHAR, VARBINARY>` 或 `STRUCT` 中，也可与外部 Datadog DDSketch SDK 互操作。
 
 :::note
-- 每个正数或负数存储区的最大桶数（`max_bins`）在内部固定为 `2048`，采用确定性的最低桶折叠策略（`CollapsingLowestDenseStore`）。
+- 每个正数或负数存储区均采用确定性的最低桶折叠策略（`CollapsingLowestDenseStore`），其最大桶数（`max_bins`）由 `relative_accuracy` 规范推导：`relative_accuracy >= 0.01` 时为 `2048`，在 `relative_accuracy = 0.001` 时自动扩展至 `20480`（上限 `32768`），在触发折叠前可覆盖约 $6 \times 10^{17}$ 的动态范围；若数据分布的动态范围超出 `max_bins`，最低量级的桶会发生折叠，此时相对误差保证仅适用于未折叠的桶。
 - `relative_accuracy` 为可选参数，默认值为 `0.01`（1% 相对误差）。指定时必须为 `[0.001, 0.5]` 范围内的 `DOUBLE` 常量字面量。
 - `expr` 为 `NULL` 或非有限值（`NaN`、`±Inf`）的行会被忽略。在 `ddsketch_accumulate_weighted` 中，`weight <= 0` 或 `weight` 为 `NULL` 的行会被忽略；单行权重或草图总计数超过 `2^53`（`9007199254740992`）时将报错。
 - 若分组内没有累积任何有效观测值，则返回 `NULL`。

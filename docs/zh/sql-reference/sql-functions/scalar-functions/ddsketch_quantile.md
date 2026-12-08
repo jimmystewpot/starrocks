@@ -12,7 +12,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 :::note
 - `ddsketch_count` 返回草图中累积的精确 `BIGINT` 观测值计数（空草图或 0 字节返回 `0`，`NULL` 输入返回 `NULL`）。
-- `ddsketch_sum`、`ddsketch_avg`、`ddsketch_min` 和 `ddsketch_max` 是根据草图的对数桶计算的**桶中点近似值（bucket-midpoint approximations）**，而非精确的原始 IEEE-754 浮点数。具体而言，`ddsketch_min(sketch)` 等价于 `ddsketch_quantile(sketch, 0.0)`，`ddsketch_max(sketch)` 等价于 `ddsketch_quantile(sketch, 1.0)`，`ddsketch_sum(sketch)` 对所有桶计算 `bin_midpoint(k) * count[k]` 之和。如果由于固定上限 `max_bins = 2048` 触发了最低桶折叠，则 `ddsketch_min`、`ddsketch_sum` 和 `ddsketch_avg` 会反映折叠后的最低桶中点值。如需精确的 `SUM`、`AVG`、`MIN` 或 `MAX`，请与草图一起使用标准 SQL 聚合函数。
+- `ddsketch_sum`、`ddsketch_avg`、`ddsketch_min` 和 `ddsketch_max` 是根据草图的桶计算的**桶中点近似值（bucket-midpoint approximations）**（支持 `Interpolation::NONE` 对数与 `Interpolation::CUBIC` 三次插值 `ddsketch.proto` 载荷），而非精确的原始 IEEE-754 浮点数。具体而言，`ddsketch_min(sketch)` 等价于 `ddsketch_quantile(sketch, 0.0)`，`ddsketch_max(sketch)` 等价于 `ddsketch_quantile(sketch, 1.0)`，`ddsketch_sum(sketch)` 对所有桶计算 `bin_midpoint(k) * count[k]` 之和。每个正数或负数存储区采用规范推导的 `max_bins` 上限（`relative_accuracy >= 0.01` 时为 `2048`，`0.001` 时扩展至 `20480`，上限 `32768`，覆盖约 $6 \times 10^{17}$ 的动态范围）；若极端数据分布或外部无界草图超出 `max_bins` 触发最低桶折叠，则 `ddsketch_min`、较低分位数、`ddsketch_sum` 和 `ddsketch_avg` 会反映折叠后的最低桶中点值。如需精确的 `SUM`、`AVG`、`MIN` 或 `MAX`，请与草图一起使用标准 SQL 聚合函数。
 - `ddsketch_empty([relative_accuracy])` 返回带有已初始化 `IndexMapping`（`count = 0`）的 11 字节标准序列化空草图。`relative_accuracy` 默认值为 `0.01`，取值范围为 `[0.001, 0.5]`。
 :::
 

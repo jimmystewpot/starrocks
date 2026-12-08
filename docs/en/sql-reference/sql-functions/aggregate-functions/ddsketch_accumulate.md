@@ -11,7 +11,7 @@ Builds a deterministic Datadog DDSketch over `expr` (or weighted `expr` with int
 The serialized `VARBINARY` payload uses Datadog's standard `ddsketch.proto` wire format (logarithmic `IndexMapping` with `Interpolation::NONE` and contiguous dense bin counts) and can be nested inside `ARRAY<VARBINARY>`, `MAP<VARCHAR, VARBINARY>`, or `STRUCT`, or exchanged with external Datadog DDSketch SDKs.
 
 :::note
-- The maximum number of bins per positive or negative store (`max_bins`) is fixed internally at `2048` using deterministic lowest-bin collapsing (`CollapsingLowestDenseStore`).
+- Each positive or negative store uses deterministic lowest-bin collapsing (`CollapsingLowestDenseStore`) with `max_bins` derived canonically from the sketch's `relative_accuracy`: `2048` for `relative_accuracy >= 0.01`, scaling automatically up to `20480` at `relative_accuracy = 0.001` (capped at `32768`). This covers a dynamic range of roughly $6 \times 10^{17}$ before collapsing; if a distribution's dynamic range exceeds `max_bins`, lowest-magnitude bins collapse and the relative-error guarantee applies only to non-collapsed bins.
 - `relative_accuracy` is optional and defaults to `0.01` (1% relative error). When specified, it must be a constant `DOUBLE` literal in `[0.001, 0.5]`.
 - `NULL` and non-finite (`NaN`, `±Inf`) values of `expr` are ignored. In `ddsketch_accumulate_weighted`, rows with `weight <= 0` or `NULL` weight are ignored, and individual weights or total sketch counts exceeding `2^53` (`9007199254740992`) return an error.
 - If no valid observations are accumulated in a group, the function returns `NULL`.

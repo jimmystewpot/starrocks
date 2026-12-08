@@ -11,8 +11,8 @@ products: [oss, enterprise, cloud, anywhere]
 如需跨行对多个草图执行聚合合并，请使用 [`ddsketch_combine`](../aggregate-functions/ddsketch_combine.md)。
 
 :::note
-- 两个输入草图必须具有兼容的 `IndexMapping` 参数（`gamma` / `relative_accuracy` 位于 `[0.001, 0.5]`，默认 `0.01`，以及 `index_offset`）。合并具有不同 `relative_accuracy` 的两个草图（包括通过 `ddsketch_empty(0.02)` 创建的不同精度空草图）在任意参数顺序下都会报错。
-- 合并后的草图通过确定性最低桶折叠将每个正数或负数存储区的最大容量固定为 `max_bins = 2048`。
+- 两个输入草图必须具有兼容的 `IndexMapping` 参数（`gamma` / `relative_accuracy` 位于 `[0.001, 0.5]`，默认 `0.01`，以及 `index_offset` 和 `interpolation` 模式：`NONE` 对数映射或 `CUBIC` 三次插值映射）。合并映射不兼容的两个草图（包括通过 `ddsketch_empty(0.02)` 创建的不同精度空草图，或混用 `NONE` 与 `CUBIC` 草图）在任意参数顺序下都会报错。
+- 合并后的草图通过确定性最低桶折叠执行规范的每存储区 `max_bins` 容量（`relative_accuracy >= 0.01` 时为 `2048`，`0.001` 时扩展至 `20480`，上限 `32768`，覆盖约 $6 \times 10^{17}$ 的动态范围）；相对误差保证适用于未折叠的桶。
 - 若 `sketch_a` 或 `sketch_b` 任一为 `NULL`，则返回 `NULL`。
 :::
 

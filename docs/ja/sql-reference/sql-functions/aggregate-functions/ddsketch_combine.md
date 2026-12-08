@@ -11,8 +11,8 @@ products: [oss, enterprise, cloud, anywhere]
 入力スケッチには、[`ddsketch_accumulate`](./ddsketch_accumulate.md)、[`ddsketch_accumulate_weighted`](./ddsketch_accumulate.md)、[`ddsketch_union`](../scalar-functions/ddsketch_union.md)、[`ddsketch_empty`](../scalar-functions/ddsketch_quantile.md) で生成されたもの、または Parquet や Iceberg から `ddsketch.proto` 形式の `VARBINARY` として外部から読み込まれたものを使用できます。
 
 :::note
-- マージされるすべてのスケッチは同一の `IndexMapping`（`[0.001, 0.5]` の範囲の `gamma` / `relative_accuracy`、デフォルト `0.01`、および `index_offset`）を共有している必要があります。異なる `relative_accuracy` パラメータで構築されたスケッチ（`ddsketch_empty(0.02)` で作成された異なる精度の空スケッチを含む）をマージすると、行の到着順序に関係なくエラーが返されます。
-- 結合後のスケッチは、決定論的な最小ビン折りたたみにより正および負の各ストアで `max_bins = 2048` の固定最大容量を維持し、分散実行において 100% 順序に依存しない結果を保証します。
+- マージされるすべてのスケッチは同一の `IndexMapping`（`[0.001, 0.5]` の範囲の `gamma` / `relative_accuracy`、デフォルト `0.01`、`index_offset`、および `interpolation` モード：`NONE` 対数マッピングまたは `CUBIC` 3次補間）を共有している必要があります。互換性のないマッピングを持つスケッチ（`ddsketch_empty(0.02)` で作成された異なる精度の空スケッチや、`NONE` と `CUBIC` の混在を含む）をマージすると、行の到着順序に関係なくエラーが返されます。
+- 結合後のスケッチは、決定論的な最小ビン折りたたみにより正および負の各ストアでマッピングから正規に導出された `max_bins` 容量（`relative_accuracy >= 0.01` で `2048`、`0.001` で `20480`、上限 `32768`、約 $6 \times 10^{17}$ のダイナミックレンジをカバー）を維持し、分散実行において 100% 順序に依存しない結果を保証します。相対誤差保証は折りたたまれていないビンに適用されます。
 - `NULL` 値および 0 バイトの `VARBINARY` スライスは無視されます。グループ内のすべての入力が `NULL` または 0 バイトの場合は `NULL` を返します。
 :::
 

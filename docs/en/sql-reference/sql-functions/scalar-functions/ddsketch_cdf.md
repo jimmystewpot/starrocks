@@ -13,7 +13,7 @@ Accepts either a scalar `DOUBLE` threshold (returning `DOUBLE`) or an `ARRAY<DOU
 :::note
 - Returns `NULL` if `sketch` is `NULL`, 0-byte, or empty (`count = 0`).
 - In the scalar overload, returns `NULL` if `value` is `NULL` or `NaN`. In the array overload, `NULL` or `NaN` elements in `values` produce `NULL` elements at the corresponding positions in the returned `ARRAY<DOUBLE>`.
-- The sketch uses a fixed maximum capacity of `max_bins = 2048` per store (`relative_accuracy` defaults to `0.01` in `[0.001, 0.5]` when accumulated) and sums the counts of all buckets whose bucket-midpoint representative value is less than or equal to `value`.
+- The sketch decodes `ddsketch.proto` payloads (`Interpolation::NONE` logarithmic and `Interpolation::CUBIC`) with a canonical per-store `max_bins` capacity (`2048` for `relative_accuracy >= 0.01`, scaling up to `20480` at `0.001`, capped at `32768`, covering a dynamic range of roughly $6 \times 10^{17}$ before lowest-magnitude bins collapse) and sums the counts of all buckets whose bucket-midpoint representative value is less than or equal to `value`.
 :::
 
 ## Syntax

@@ -11,7 +11,7 @@ products: [oss, enterprise, cloud, anywhere]
 当异步物化视图存储了具有相同 `relative_accuracy` 的 [`ddsketch_accumulate(expr [, relative_accuracy])`](./ddsketch_accumulate.md) 时，StarRocks 优化器会自动将针对基表的 `ddsketch_percentile(expr, p [, relative_accuracy])` 查询透明改写为针对物化视图的 [`ddsketch_quantile`](../scalar-functions/ddsketch_quantile.md)（上卷时配合 [`ddsketch_combine`](./ddsketch_combine.md)）。
 
 :::note
-- 每个正数或负数存储区的最大桶数（`max_bins`）在内部固定为 `2048`，采用确定性的最低桶折叠策略（`CollapsingLowestDenseStore`），保证多阶段分布式聚合下百分位数估计结果与数据到达及合并顺序无关。
+- 每个正数或负数存储区均采用确定性的最低桶折叠策略（`CollapsingLowestDenseStore`），其最大桶数（`max_bins`）由 `relative_accuracy` 规范推导：`relative_accuracy >= 0.01` 时为 `2048`，`relative_accuracy = 0.001` 时自动扩展至 `20480`（上限 `32768`），保证多阶段分布式聚合下百分位数估计结果与数据到达及合并顺序无关。该容量在折叠前可覆盖约 $6 \times 10^{17}$ 的动态范围；若数据分布超出该范围，最低量级的桶会发生折叠，相对误差保证仅适用于未折叠的桶。
 - `relative_accuracy` 为可选参数，默认值为 `0.01`（1% 相对误差）。指定时必须为 `[0.001, 0.5]` 范围内的 `DOUBLE` 常量字面量。
 - `p` 必须为 `[0.0, 1.0]` 范围内的非空 `DOUBLE` 常量，或每个元素均非空且位于 `[0.0, 1.0]` 范围内的非空常量数组 `ARRAY<DOUBLE>`。
 - 若未累积任何有效有限观测值（在 `ddsketch_percentile_weighted` 中需 `weight > 0`），则返回 `NULL`。

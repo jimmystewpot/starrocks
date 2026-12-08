@@ -13,7 +13,7 @@ products: [oss, enterprise, cloud, anywhere]
 :::note
 - `sketch` が `NULL`、0 バイト、または空スケッチ（`count = 0`）の場合は `NULL` を返します。
 - スカラーオーバーロードでは、`value` が `NULL` または `NaN` の場合に `NULL` を返します。配列オーバーロードでは、`values` 内の `NULL` または `NaN` 要素に対して、返される `ARRAY<DOUBLE>` の対応する位置に `NULL` 要素を生成します。
-- スケッチはストアごとに固定された最大容量 `max_bins = 2048`（累積時の `relative_accuracy` は `[0.001, 0.5]` の範囲でデフォルト `0.01`）を使用し、ビン中点の代表値が `value` 以下であるすべてのビンのカウントを合計します。
+- スケッチは `Interpolation::NONE`（対数）および `Interpolation::CUBIC`（3次補間）の `ddsketch.proto` ペイロードをデコードでき、ストアごとに正規の `max_bins` 容量（`relative_accuracy >= 0.01` で `2048`、`0.001` で `20480`、上限 `32768`、最小ビンの折りたたみ前に約 $6 \times 10^{17}$ のダイナミックレンジをカバー）を使用して、ビン中点の代表値が `value` 以下であるすべてのビンのカウントを合計します。
 :::
 
 ## 構文

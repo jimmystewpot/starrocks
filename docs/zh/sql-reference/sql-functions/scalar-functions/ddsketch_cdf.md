@@ -13,7 +13,7 @@ products: [oss, enterprise, cloud, anywhere]
 :::note
 - 若 `sketch` 为 `NULL`、0 字节或空草图（`count = 0`），则返回 `NULL`。
 - 在标量重载中，若 `value` 为 `NULL` 或 `NaN`，则返回 `NULL`。在数组重载中，`values` 中的 `NULL` 或 `NaN` 元素会在返回的 `ARRAY<DOUBLE>` 对应位置生成 `NULL` 元素。
-- 草图每个存储区的最大桶数固定为 `max_bins = 2048`（累积时 `relative_accuracy` 默认值为 `0.01`，范围 `[0.001, 0.5]`），函数会累加所有桶中点代表值小于或等于 `value` 的桶计数占总计数的比例。
+- 草图支持解码 `Interpolation::NONE`（对数）与 `Interpolation::CUBIC`（三次插值）格式的 `ddsketch.proto` 载荷，并按规范的每存储区 `max_bins` 容量执行解码（`relative_accuracy >= 0.01` 时为 `2048`，`0.001` 时扩展至 `20480`，上限 `32768`，折叠前可覆盖约 $6 \times 10^{17}$ 的动态范围），函数会累加所有桶中点代表值小于或等于 `value` 的桶计数占总计数的比例。
 :::
 
 ## 语法

@@ -11,8 +11,8 @@ products: [oss, enterprise, cloud, anywhere]
 テーブルまたはグループ内の複数行にわたる集計マージには、[`ddsketch_combine`](../aggregate-functions/ddsketch_combine.md) を使用してください。
 
 :::note
-- 両方の入力スケッチは互換性のある `IndexMapping` パラメータ（`[0.001, 0.5]` の範囲の `gamma` / `relative_accuracy`、デフォルト `0.01`、および `index_offset`）を持っている必要があります。異なる `relative_accuracy` を持つ 2 つのスケッチ（`ddsketch_empty(0.02)` で作成された異なる精度の空スケッチを含む）をマージすると、引数の順序に関係なくエラーが返されます。
-- マージされたスケッチは、決定論的な最小ビン折りたたみにより、正および負の各ストアで `max_bins = 2048` の固定最大容量を維持します。
+- 両方の入力スケッチは互換性のある `IndexMapping` パラメータ（`[0.001, 0.5]` の範囲の `gamma` / `relative_accuracy`、デフォルト `0.01`、`index_offset`、および `interpolation` モード：`NONE` 対数または `CUBIC` 3次補間）を持っている必要があります。互換性のないマッピングを持つ 2 つのスケッチ（`ddsketch_empty(0.02)` で作成された異なる精度の空スケッチや、`NONE` と `CUBIC` の混在を含む）をマージすると、引数の順序に関係なくエラーが返されます。
+- マージされたスケッチは、決定論的な最小ビン折りたたみにより、正および負の各ストアで正規の `max_bins` 容量（`relative_accuracy >= 0.01` で `2048`、`0.001` で `20480`、上限 `32768`、約 $6 \times 10^{17}$ のダイナミックレンジをカバー）を維持します。相対誤差保証は折りたたまれていないビンに適用されます。
 - `sketch_a` または `sketch_b` のいずれかが `NULL` の場合は `NULL` を返します。
 :::
 
