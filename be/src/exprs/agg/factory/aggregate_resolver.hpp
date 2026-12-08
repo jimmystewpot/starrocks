@@ -188,20 +188,21 @@ public:
         _infos_mapping.emplace(std::make_tuple(name, ArgType, RetType, true, true), track_function(nullable_agg));
     }
 
-    template <LogicalType ArgType, LogicalType RetType, class StateType,
+    template <LogicalType ArgType, LogicalType RetType, class StateType, bool IgnoreNullInConvert = true,
               typename SpecificAggFunctionPtr = AggregateFunctionPtr,
               IsAggNullPred<StateType> AggNullPred = AggNonNullPred<StateType>>
     void add_aggregate_mapping_variadic(const std::string& name, bool is_window, SpecificAggFunctionPtr fun,
                                         AggNullPred null_pred = AggNullPred()) {
         track_function(fun);
         _infos_mapping.emplace(std::make_tuple(name, ArgType, RetType, false, false), fun);
-        auto variadic_agg = AggregateFactory::MakeNullableAggregateFunctionVariadic<StateType>(fun, null_pred);
+        auto variadic_agg =
+                AggregateFactory::MakeNullableAggregateFunctionVariadic<StateType, IgnoreNullInConvert>(fun, null_pred);
         _infos_mapping.emplace(std::make_tuple(name, ArgType, RetType, false, true), track_function(variadic_agg));
 
         if (is_window) {
             _infos_mapping.emplace(std::make_tuple(name, ArgType, RetType, true, false), fun);
-            auto variadic_agg =
-                    AggregateFactory::MakeNullableAggregateFunctionVariadic<StateType>(fun, std::move(null_pred));
+            auto variadic_agg = AggregateFactory::MakeNullableAggregateFunctionVariadic<StateType, IgnoreNullInConvert>(
+                    fun, std::move(null_pred));
             _infos_mapping.emplace(std::make_tuple(name, ArgType, RetType, true, true), track_function(variadic_agg));
         }
     }

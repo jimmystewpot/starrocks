@@ -155,7 +155,8 @@ public:
     static AggregateFunctionPtr MakeNullableAggregateFunctionUnary(NestedFunctionPtr nested_function,
                                                                    AggNullPred null_pred = AggNullPred());
 
-    template <typename NestedState, IsAggNullPred<NestedState> AggNullPredType = AggNonNullPred<NestedState>>
+    template <typename NestedState, bool IgnoreNullInConvert = true,
+              IsAggNullPred<NestedState> AggNullPredType = AggNonNullPred<NestedState>>
     static AggregateFunctionPtr MakeNullableAggregateFunctionVariadic(AggregateFunctionPtr nested_function,
                                                                       AggNullPredType null_pred = AggNullPredType());
 
@@ -394,12 +395,12 @@ AggregateFunctionPtr AggregateFactory::MakeNullableAggregateFunctionUnary(Nested
                                               AggNullPred>(nested_function, std::move(null_pred));
 }
 
-template <typename NestedState, IsAggNullPred<NestedState> AggNullPredType>
+template <typename NestedState, bool IgnoreNullInConvert, IsAggNullPred<NestedState> AggNullPredType>
 AggregateFunctionPtr AggregateFactory::MakeNullableAggregateFunctionVariadic(AggregateFunctionPtr nested_function,
                                                                              AggNullPredType null_pred) {
     using AggregateDataType = NullableAggregateFunctionState<NestedState, false>;
-    return new NullableAggregateFunctionVariadic<AggregateDataType, AggNullPredType>(nested_function,
-                                                                                     std::move(null_pred));
+    return new NullableAggregateFunctionVariadic<AggregateDataType, AggNullPredType, IgnoreNullInConvert>(
+            nested_function, std::move(null_pred));
 }
 
 template <LogicalType LT>

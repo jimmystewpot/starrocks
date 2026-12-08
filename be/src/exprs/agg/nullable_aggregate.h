@@ -91,7 +91,8 @@ struct NullableAggregateFunctionState
 
 template <typename F, typename State>
 concept IsAggNullPred = requires(F f, State arg) {
-    { f(arg) } -> std::convertible_to<bool>;
+    { f(arg) }
+    ->std::convertible_to<bool>;
 };
 
 template <typename State>
@@ -959,7 +960,8 @@ public:
 };
 
 template <typename State,
-          IsAggNullPred<typename State::NestedState> AggNullPredType = AggNonNullPred<typename State::NestedState>>
+          IsAggNullPred<typename State::NestedState> AggNullPredType = AggNonNullPred<typename State::NestedState>,
+          bool IgnoreNullInConvert = true>
 class NullableAggregateFunctionVariadic final
         : public NullableAggregateFunctionBase<AggregateFunctionPtr, State, false, true, AggNullPredType> {
 public:
@@ -1104,21 +1106,51 @@ public:
         NullData& dst_null_data = dst_nullable_column->null_column_data();
 
         Columns data_columns;
-        data_columns.reserve(src.size());
+        if constexpr (IgnoreNullInConvert) {
+            data_columns.reserve(src.size());
+        }
 
         bool has_nullable_column = false;
         for (const auto& i : src) {
             if (i->is_nullable()) {
                 has_nullable_column = true;
-                const auto* nullable_column = down_cast<const NullableColumn*>(
-                        ColumnHelper::unpack_and_duplicate_const_column(i->size(), i).get());
-                data_columns.emplace_back(nullable_column->data_column());
-                if (i->has_null()) {
+                if constexpr (IgnoreNullInConvert) {
+                    const auto* nullable_column = down_cast<const NullableColumn*>(
+                            ColumnHelper::unpack_and_duplicate_const_column(i->size(), i).get());
+                    data_columns.emplace_back(nullable_column->data_column());
+                    if (i->has_null()) {
+                        dst_nullable_column->set_has_null(true);
+                        const auto src_null_data = nullable_column->immutable_null_column_data();
+
+                        size_t null_size = SIMD::count_nonzero(src_null_data);
+                        // if one column only has null element, set dst_column all null
+                        if (null_size == chunk_size) {
+                            dst_nullable_column->data_column_raw_ptr()->resize(chunk_size);
+                            for (int j = 0; j < chunk_size; ++j) {
+                                dst_null_data[j] |= 1;
+                            }
+                            return;
+                        }
+
+                        // for one row, every columns should be probing to obtain null column.
+                        for (int j = 0; j < chunk_size; ++j) {
+                            dst_null_data[j] |= src_null_data[j];
+                        }
+                    }
+                } else if (i->has_null()) {
                     dst_nullable_column->set_has_null(true);
+                    if (i->only_null()) {
+                        dst_nullable_column->data_column_raw_ptr()->resize(chunk_size);
+                        for (int j = 0; j < chunk_size; ++j) {
+                            dst_null_data[j] |= 1;
+                        }
+                        return;
+                    }
+                    const auto* nullable_column = down_cast<const NullableColumn*>(
+                            ColumnHelper::unpack_and_duplicate_const_column(i->size(), i).get());
                     const auto src_null_data = nullable_column->immutable_null_column_data();
 
                     size_t null_size = SIMD::count_nonzero(src_null_data);
-                    // if one column only has null element, set dst_column all null
                     if (null_size == chunk_size) {
                         dst_nullable_column->data_column_raw_ptr()->resize(chunk_size);
                         for (int j = 0; j < chunk_size; ++j) {
@@ -1127,21 +1159,24 @@ public:
                         return;
                     }
 
-                    // for one row, every columns should be probing to obtain null column.
                     for (int j = 0; j < chunk_size; ++j) {
                         dst_null_data[j] |= src_null_data[j];
                     }
                 }
-            } else {
+            } else if constexpr (IgnoreNullInConvert) {
                 data_columns.emplace_back(i);
             }
         }
 
         auto data_col = dst_nullable_column->data_column()->as_mutable_ptr();
-        if (!has_nullable_column) {
-            this->nested_function->convert_to_serialize_format(ctx, src, chunk_size, data_col);
+        if constexpr (IgnoreNullInConvert) {
+            if (!has_nullable_column) {
+                this->nested_function->convert_to_serialize_format(ctx, src, chunk_size, data_col);
+            } else {
+                this->nested_function->convert_to_serialize_format(ctx, data_columns, chunk_size, data_col);
+            }
         } else {
-            this->nested_function->convert_to_serialize_format(ctx, data_columns, chunk_size, data_col);
+            this->nested_function->convert_to_serialize_format(ctx, src, chunk_size, data_col);
         }
         // since data_col maybe changed, we need to get it again
         dst_nullable_column->data_column() = std::move(data_col);

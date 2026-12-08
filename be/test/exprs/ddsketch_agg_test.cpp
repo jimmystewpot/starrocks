@@ -798,4 +798,141 @@ TEST_F(DDSketchAggTest, TestNullableVariadicSpillNonNullableDst) {
     }
 }
 
+TEST_F(DDSketchAggTest, TestNullableStreamingWeightedConvertSkipsNullRows) {
+    const int64_t overflow_weight = static_cast<int64_t>(DDSketch::kMaxExactDoubleCount) + 1;
+
+    auto make_inputs = [&](bool include_valid_row) {
+        auto val_data = DoubleColumn::create();
+        auto val_null = NullColumn::create();
+        auto weight_data = Int64Column::create();
+        auto weight_null = NullColumn::create();
+
+        // Row 0: val = NULL, weight = 2^53 + 1 (non-null)
+        val_data->append(0.0);
+        val_null->append(1);
+        weight_data->append(overflow_weight);
+        weight_null->append(0);
+
+        // Row 1: val = 1.0 (non-null), weight = NULL (raw Int64Column slot holds 2^53 + 1)
+        val_data->append(1.0);
+        val_null->append(0);
+        weight_data->append(overflow_weight);
+        weight_null->append(1);
+
+        if (include_valid_row) {
+            // Row 2: val = 42.0, weight = 5
+            val_data->append(42.0);
+            val_null->append(0);
+            weight_data->append(5);
+            weight_null->append(0);
+        }
+
+        ColumnPtr val_col = NullableColumn::create(std::move(val_data), std::move(val_null));
+        ColumnPtr weight_col = NullableColumn::create(std::move(weight_data), std::move(weight_null));
+        return std::make_pair(std::move(val_col), std::move(weight_col));
+    };
+
+    // 1. ddsketch_accumulate_weighted nullable streaming convert_to_serialize_format
+    {
+        std::vector<TypeDescriptor> args = {TYPE_DOUBLE_DESC, TYPE_BIGINT_DESC};
+        std::unique_ptr<FunctionContext> ctx(
+                FunctionContext::create_test_context(std::move(args), TYPE_VARBINARY_DESC));
+        const AggregateFunction* func =
+                get_aggregate_function("ddsketch_accumulate_weighted", TYPE_DOUBLE, TYPE_VARBINARY, true);
+        ASSERT_NE(nullptr, func);
+
+        auto [val_col, weight_col] = make_inputs(true);
+        MutableColumnPtr dst = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        func->convert_to_serialize_format(ctx.get(), Columns{val_col, weight_col}, 3, dst);
+        ASSERT_FALSE(ctx->has_error()) << ctx->error_msg();
+        ASSERT_EQ(3u, dst->size());
+        EXPECT_TRUE(dst->is_null(0));
+        EXPECT_TRUE(dst->is_null(1));
+        EXPECT_FALSE(dst->is_null(2));
+
+        auto st = ManagedAggrState::create(ctx.get(), func);
+        for (size_t i = 0; i < dst->size(); ++i) {
+            func->merge(ctx.get(), dst.get(), st->state(), i);
+        }
+        ASSERT_FALSE(ctx->has_error()) << ctx->error_msg();
+
+        auto out = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        func->finalize_to_column(ctx.get(), st->state(), out.get());
+        ASSERT_EQ(1u, out->size());
+        EXPECT_FALSE(out->is_null(0));
+        DDSketch decoded;
+        const auto* bin_col = down_cast<const BinaryColumn*>(out->data_column().get());
+        ASSERT_TRUE(decoded.deserialize(bin_col->get_slice(0)).ok());
+        EXPECT_EQ(5u, decoded.total_count());
+        EXPECT_NEAR(42.0, decoded.quantile(0.5), 42.0 * 0.015);
+    }
+
+    // 2. ddsketch_percentile_weighted (scalar) nullable streaming convert_to_serialize_format
+    {
+        std::vector<TypeDescriptor> args = {TYPE_DOUBLE_DESC, TYPE_BIGINT_DESC, TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC};
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context(std::move(args), TYPE_DOUBLE_DESC));
+        const AggregateFunction* func =
+                get_aggregate_function("ddsketch_percentile_weighted", TYPE_DOUBLE, TYPE_DOUBLE, true);
+        ASSERT_NE(nullptr, func);
+
+        auto [val_col, weight_col] = make_inputs(true);
+        auto p_col = ColumnHelper::create_const_column<TYPE_DOUBLE>(0.5, 3);
+        auto alpha_col = ColumnHelper::create_const_column<TYPE_DOUBLE>(0.01, 3);
+
+        MutableColumnPtr dst = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        func->convert_to_serialize_format(ctx.get(), Columns{val_col, weight_col, p_col, alpha_col}, 3, dst);
+        ASSERT_FALSE(ctx->has_error()) << ctx->error_msg();
+        ASSERT_EQ(3u, dst->size());
+        EXPECT_TRUE(dst->is_null(0));
+        EXPECT_TRUE(dst->is_null(1));
+        EXPECT_FALSE(dst->is_null(2));
+
+        auto st = ManagedAggrState::create(ctx.get(), func);
+        for (size_t i = 0; i < dst->size(); ++i) {
+            func->merge(ctx.get(), dst.get(), st->state(), i);
+        }
+        ASSERT_FALSE(ctx->has_error()) << ctx->error_msg();
+
+        auto out = NullableColumn::create(DoubleColumn::create(), NullColumn::create());
+        func->finalize_to_column(ctx.get(), st->state(), out.get());
+        ASSERT_EQ(1u, out->size());
+        EXPECT_FALSE(out->is_null(0));
+        const auto* dcol = down_cast<const DoubleColumn*>(out->data_column().get());
+        EXPECT_NEAR(42.0, dcol->get_data()[0], 42.0 * 0.015);
+    }
+
+    // 3. ddsketch_percentile_weighted (array) when every row has a NULL in either val or weight
+    {
+        std::vector<TypeDescriptor> args = {TYPE_DOUBLE_DESC, TYPE_BIGINT_DESC, array_double_type_desc()};
+        std::unique_ptr<FunctionContext> ctx(
+                FunctionContext::create_test_context(std::move(args), array_double_type_desc()));
+        const AggregateFunction* func =
+                get_aggregate_function("ddsketch_percentile_weighted", TYPE_DOUBLE, TYPE_ARRAY, true);
+        ASSERT_NE(nullptr, func);
+
+        auto [val_col, weight_col] = make_inputs(false);
+        auto q_arr = make_const_double_array({0.5, 0.9}, 2);
+
+        MutableColumnPtr dst = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        func->convert_to_serialize_format(ctx.get(), Columns{val_col, weight_col, q_arr}, 2, dst);
+        ASSERT_FALSE(ctx->has_error()) << ctx->error_msg();
+        ASSERT_EQ(2u, dst->size());
+        EXPECT_TRUE(dst->is_null(0));
+        EXPECT_TRUE(dst->is_null(1));
+
+        auto st = ManagedAggrState::create(ctx.get(), func);
+        for (size_t i = 0; i < dst->size(); ++i) {
+            func->merge(ctx.get(), dst.get(), st->state(), i);
+        }
+        ASSERT_FALSE(ctx->has_error()) << ctx->error_msg();
+
+        auto inner_arr = ArrayColumn::create(NullableColumn::create(DoubleColumn::create(), NullColumn::create()),
+                                             UInt32Column::create());
+        auto out = NullableColumn::create(std::move(inner_arr), NullColumn::create());
+        func->finalize_to_column(ctx.get(), st->state(), out.get());
+        ASSERT_EQ(1u, out->size());
+        EXPECT_TRUE(out->is_null(0));
+    }
+}
+
 } // namespace starrocks
