@@ -11,8 +11,8 @@ Datadog DDSketch を使用して、単一のクエリで `expr`（または整�
 非同期マテリアライズドビューに同じ `relative_accuracy` の [`ddsketch_accumulate(expr [, relative_accuracy])`](./ddsketch_accumulate.md) が保存されている場合、StarRocks オプティマイザは `ddsketch_percentile(expr, p [, relative_accuracy])` クエリを自動的にマテリアライズドビューに対する [`ddsketch_quantile`](../scalar-functions/ddsketch_quantile.md)（ロールアップ時は [`ddsketch_combine`](./ddsketch_combine.md) との組み合わせ）に書き換えます。
 
 :::note
-- 正および負の各ストアは決定論的な最小ビン折りたたみ（`CollapsingLowestDenseStore`）を使用し、`max_bins` は `relative_accuracy` から正規に決定されます（`relative_accuracy >= 0.01` では `2048`、`relative_accuracy = 0.001` では `20480` まで自動拡張、上限 `32768`）。これによりマルチフェーズ分散集計全体で順序に依存しないパーセンタイル推定を保証します。折りたたみが発生するまでに約 $6 \times 10^{17}$ のダイナミックレンジをカバーし、それを超える場合は最小の大きさのビンが折りたたまれ、相対誤差保証は折りたたまれていないビンのみに適用されます。
-- `relative_accuracy` は省略可能で、デフォルトは `0.01`（1% の相対誤差）です。指定する場合は、`[0.001, 0.5]` の範囲の `DOUBLE` 定数リテラルである必要があります。
+- 正および負の各ストアは決定論的な最小ビン折りたたみ（`CollapsingLowestDenseStore`）を使用し、`max_bins` は `relative_accuracy` から正規に決定されます（`relative_accuracy >= 0.01` では `2048`、`relative_accuracy = 0.001` では `20480` まで自動拡張、上限 `32768`）。これによりマルチフェーズ分散集計全体で順序に依存しないパーセンタイル推定を保証します。折りたたみが発生するまでに約 6 × 10^17 のダイナミックレンジをカバーし、それを超える場合は最小の大きさのビンが折りたたまれ、相対誤差保証は折りたたまれていないビンのみに適用されます。
+- `relative_accuracy` は省略可能で、デフォルトは `0.01`（1% の相対誤差）です。指定する場合は、`[0.001, 0.5]` の範囲の `DOUBLE` 定数式である必要があります。
 - `p` は `[0.0, 1.0]` の範囲の非 NULL `DOUBLE` 定数、またはすべての要素が非 NULL かつ `[0.0, 1.0]` の範囲にある空でない定数配列 `ARRAY<DOUBLE>` である必要があります。
 - 有効な有限観測値（`ddsketch_percentile_weighted` では `weight > 0`）が累積されなかった場合は `NULL` を返します。
 :::

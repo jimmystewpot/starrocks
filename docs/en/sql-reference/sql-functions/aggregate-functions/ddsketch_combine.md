@@ -12,7 +12,7 @@ Input sketches can be produced by [`ddsketch_accumulate`](./ddsketch_accumulate.
 
 :::note
 - All merged sketches must share the same `IndexMapping` (`gamma` / `relative_accuracy` in `[0.001, 0.5]`, default `0.01`, `index_offset`, and `interpolation` mode: `NONE` logarithmic or `CUBIC`). Merging sketches with incompatible mappings (including an empty sketch created with a different accuracy via `ddsketch_empty(0.02)`, or mixing `NONE` and `CUBIC` sketches) returns an error, regardless of row arrival order.
-- Each positive or negative store enforces a canonical `max_bins` capacity derived from the mapping (`2048` for `relative_accuracy >= 0.01`, scaling up to `20480` at `0.001`, capped at `32768`, covering a dynamic range of roughly $6 \times 10^{17}$) via deterministic lowest-bin collapsing, ensuring 100% order-independent results across distributed execution. The relative-error guarantee applies to non-collapsed bins.
+- Each positive or negative store enforces a canonical `max_bins` capacity derived from the mapping (`2048` for `relative_accuracy >= 0.01`, scaling up to `20480` at `0.001`, capped at `32768`, covering a dynamic range of roughly 6 × 10^17) via deterministic lowest-bin collapsing, ensuring 100% order-independent results across distributed execution. The relative-error guarantee applies to non-collapsed bins.
 - `NULL` values and 0-byte `VARBINARY` slices are ignored. Returns `NULL` if all inputs in a group are `NULL` or 0-byte slices.
 :::
 
