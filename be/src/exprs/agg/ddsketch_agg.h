@@ -379,7 +379,11 @@ public:
             return;
         }
         const double val = ddsketch_agg_detail::extract_double_value(columns[0], row_num);
-        st.sketch.add(val);
+        Status status = st.sketch.add(val);
+        if (UNLIKELY(!status.ok())) {
+            ctx->set_error(std::string(status.message()).c_str());
+            return;
+        }
         st.sync_mem_usage(ctx);
     }
 
@@ -401,7 +405,11 @@ public:
         if (!columns[0]->is_constant() && !columns[0]->is_nullable()) {
             if (const auto* dcol = dynamic_cast<const DoubleColumn*>(columns[0])) {
                 const double* values = dcol->immutable_data().data();
-                st.sketch.add_batch(values, chunk_size);
+                Status status = st.sketch.add_batch(values, chunk_size);
+                if (UNLIKELY(!status.ok())) {
+                    ctx->set_error(std::string(status.message()).c_str());
+                    return;
+                }
                 st.sync_mem_usage(ctx);
                 return;
             }
@@ -444,7 +452,14 @@ public:
                 continue;
             }
             sketch.reinit(alpha);
-            sketch.add(val);
+            Status status = sketch.add(val);
+            if (UNLIKELY(!status.ok())) {
+                ctx->set_error(std::string(status.message()).c_str());
+                for (; i < chunk_size; ++i) {
+                    result->append_default();
+                }
+                return;
+            }
             ddsketch_agg_detail::append_serialized_sketch(sketch, result);
         }
     }
@@ -703,7 +718,11 @@ public:
                 return;
             }
         } else {
-            st.sketch.add(val);
+            Status status = st.sketch.add(val);
+            if (UNLIKELY(!status.ok())) {
+                ctx->set_error(std::string(status.message()).c_str());
+                return;
+            }
         }
         st.sync_mem_usage(ctx);
     }
@@ -723,8 +742,10 @@ public:
             if (!columns[0]->is_constant() && !columns[0]->is_nullable()) {
                 if (const auto* dcol = dynamic_cast<const DoubleColumn*>(columns[0])) {
                     const double* values = dcol->immutable_data().data();
-                    for (size_t i = 0; i < chunk_size; ++i) {
-                        st.sketch.add(values[i]);
+                    Status status = st.sketch.add_batch(values, chunk_size);
+                    if (UNLIKELY(!status.ok())) {
+                        ctx->set_error(std::string(status.message()).c_str());
+                        return;
                     }
                     st.sync_mem_usage(ctx);
                     return;
@@ -907,7 +928,14 @@ public:
                         }
                     }
                 } else {
-                    sketch.add(val);
+                    Status status = sketch.add(val);
+                    if (UNLIKELY(!status.ok())) {
+                        ctx->set_error(std::string(status.message()).c_str());
+                        for (; i < chunk_size; ++i) {
+                            result->append_default();
+                        }
+                        return;
+                    }
                 }
             }
             ddsketch_agg_detail::append_versioned_percentile_state(sketch, quantiles, result);

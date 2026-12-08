@@ -91,11 +91,11 @@ TEST_F(DDSketchAggTest, TestAccumulateAndCombineLifecycle) {
         DDSketch expected(0.01);
         for (int i = 1; i <= 50; ++i) {
             col1->append(static_cast<double>(i));
-            expected.add(static_cast<double>(i));
+            ASSERT_TRUE(expected.add(static_cast<double>(i)).ok());
         }
         for (int i = 51; i <= 100; ++i) {
             col2->append(static_cast<double>(i));
-            expected.add(static_cast<double>(i));
+            ASSERT_TRUE(expected.add(static_cast<double>(i)).ok());
         }
 
         const Column* raw1[] = {col1.get()};
@@ -187,7 +187,7 @@ TEST_F(DDSketchAggTest, TestAccumulateAndCombineLifecycle) {
 
         DDSketch expected_002(0.02);
         for (int i = 1; i <= 50; ++i) {
-            expected_002.add(static_cast<double>(i));
+            ASSERT_TRUE(expected_002.add(static_cast<double>(i)).ok());
         }
         auto expected_bytes = serialize_sketch(expected_002);
         EXPECT_EQ(Slice(reinterpret_cast<const char*>(expected_bytes.data()), expected_bytes.size()),
@@ -250,7 +250,7 @@ TEST_F(DDSketchAggTest, TestAccumulateAndCombineLifecycle) {
 
 TEST_F(DDSketchAggTest, TestCombineAndMismatchError) {
     DDSketch sk_001(0.01);
-    sk_001.add(42.0);
+    ASSERT_TRUE(sk_001.add(42.0).ok());
     auto bytes_001 = serialize_sketch(sk_001);
     Slice slice_001(reinterpret_cast<const char*>(bytes_001.data()), bytes_001.size());
 

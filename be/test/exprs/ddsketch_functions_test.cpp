@@ -166,7 +166,7 @@ TEST_F(DDSketchFunctionsTest, TestEmptySketchFunctions) {
 TEST_F(DDSketchFunctionsTest, TestScalarQuantileCdfAndStats) {
     DDSketch sketch(0.01);
     for (int i = 1; i <= 100; ++i) {
-        sketch.add(static_cast<double>(i));
+        ASSERT_TRUE(sketch.add(static_cast<double>(i)).ok());
     }
     auto sketch_bytes = serialize_sketch(sketch);
     Slice sketch_slice(reinterpret_cast<const char*>(sketch_bytes.data()), sketch_bytes.size());
@@ -358,7 +358,7 @@ TEST_F(DDSketchFunctionsTest, TestScalarQuantileCdfAndStats) {
 TEST_F(DDSketchFunctionsTest, TestQuantileAndCdfArrayEdgeCases) {
     DDSketch sketch(0.01);
     for (int i = 1; i <= 100; ++i) {
-        sketch.add(static_cast<double>(i));
+        ASSERT_TRUE(sketch.add(static_cast<double>(i)).ok());
     }
     auto sketch_bytes = serialize_sketch(sketch);
     Slice sketch_slice(reinterpret_cast<const char*>(sketch_bytes.data()), sketch_bytes.size());
@@ -479,12 +479,12 @@ TEST_F(DDSketchFunctionsTest, TestPairwiseUnionAndMismatch) {
     DDSketch sk_b(0.01);
     DDSketch sk_expected(0.01);
     for (int i = 1; i <= 50; ++i) {
-        sk_a.add(static_cast<double>(i));
-        sk_expected.add(static_cast<double>(i));
+        ASSERT_TRUE(sk_a.add(static_cast<double>(i)).ok());
+        ASSERT_TRUE(sk_expected.add(static_cast<double>(i)).ok());
     }
     for (int i = 51; i <= 100; ++i) {
-        sk_b.add(static_cast<double>(i));
-        sk_expected.add(static_cast<double>(i));
+        ASSERT_TRUE(sk_b.add(static_cast<double>(i)).ok());
+        ASSERT_TRUE(sk_expected.add(static_cast<double>(i)).ok());
     }
     auto bytes_a = serialize_sketch(sk_a);
     auto bytes_b = serialize_sketch(sk_b);
@@ -596,7 +596,7 @@ TEST_F(DDSketchFunctionsTest, TestPairwiseUnionAndMismatch) {
 TEST_F(DDSketchFunctionsTest, TestConstAndNullableColumnCombinations) {
     DDSketch sk(0.01);
     for (int i = 1; i <= 100; ++i) {
-        sk.add(static_cast<double>(i));
+        ASSERT_TRUE(sk.add(static_cast<double>(i)).ok());
     }
     auto bytes = serialize_sketch(sk);
     Slice sk_slice(reinterpret_cast<const char*>(bytes.data()), bytes.size());
