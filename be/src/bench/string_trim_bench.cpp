@@ -26,6 +26,7 @@
 #include <immintrin.h>
 #endif
 
+#include "base/container/raw_container.h"
 #include "base/string/byte_set.h"
 #include "base/string/trim.h"
 
@@ -82,33 +83,36 @@ static inline const char* legacy_skip_leading_single(const char* begin, const ch
 }
 
 static inline const char* legacy_skip_trailing_single(const char* begin, const char* end, char c) {
-    if (begin == nullptr || begin == end) {
+    if (begin == nullptr || begin >= end) {
         return end;
     }
     auto p = end;
 #if defined(__SSE2__)
-    const auto size = end - begin;
-    const auto SSE2_BYTES = sizeof(__m128i);
-    const auto sse2_begin = end - (size & ~(SSE2_BYTES - 1));
-    const auto spaces = _mm_set1_epi8(c);
-    for (p = end - SSE2_BYTES; p >= sse2_begin; p -= SSE2_BYTES) {
-        uint32_t masks =
-                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), spaces));
-        int pos = __builtin_clz(~(masks << SSE2_BYTES));
-        if (pos < static_cast<int>(SSE2_BYTES)) {
-            return p + SSE2_BYTES - pos;
-        }
+    constexpr size_t SSE2_BYTES = sizeof(__m128i);
+    if (static_cast<size_t>(end - begin) >= SSE2_BYTES) {
+        const auto spaces = _mm_set1_epi8(c);
+        do {
+            const char* chunk = p - SSE2_BYTES;
+            uint32_t masks =
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(chunk)), spaces));
+            int pos = __builtin_clz(~(masks << SSE2_BYTES));
+            if (pos < static_cast<int>(SSE2_BYTES)) {
+                return p - pos;
+            }
+            p = chunk;
+        } while (static_cast<size_t>(p - begin) >= SSE2_BYTES);
     }
-    p += SSE2_BYTES;
 #endif
     if (c == ' ') {
-        for (--p; p >= begin && *p == ' '; --p) {
+        while (p > begin && *(p - 1) == ' ') {
+            --p;
         }
     } else {
-        for (--p; p >= begin && *p == c; --p) {
+        while (p > begin && *(p - 1) == c) {
+            --p;
         }
     }
-    return p + 1;
+    return p;
 }
 
 static inline const char* legacy_skip_leading_multi(const char* begin, const char* end, std::string_view remove) {
@@ -119,13 +123,14 @@ static inline const char* legacy_skip_leading_multi(const char* begin, const cha
 }
 
 static inline const char* legacy_skip_trailing_multi(const char* begin, const char* end, std::string_view remove) {
-    if (begin == nullptr || begin == end) {
+    if (begin == nullptr || begin >= end) {
         return end;
     }
     auto p = end;
-    for (--p; p >= begin && remove.find(*p) != std::string_view::npos; --p) {
+    while (p > begin && remove.find(*(p - 1)) != std::string_view::npos) {
+        --p;
     }
-    return p + 1;
+    return p;
 }
 
 struct TrimBenchBatch {
@@ -140,8 +145,9 @@ static TrimBenchBatch BuildTrimBenchBatch(size_t str_len, size_t lead_pad, size_
     batch.arena.resize(kBatch * str_len);
     batch.slices.resize(kBatch);
     batch.offsets.resize(kBatch + 1, 0);
-    const size_t total_pad = lead_pad + trail_pad;
-    const size_t body_len = (total_pad <= str_len) ? (str_len - total_pad) : 0;
+    lead_pad = std::min(lead_pad, str_len);
+    trail_pad = std::min(trail_pad, str_len - lead_pad);
+    const size_t body_len = str_len - lead_pad - trail_pad;
     for (size_t i = 0; i < kBatch; ++i) {
         char* dst = batch.arena.data() + i * str_len;
         for (size_t j = 0; j < lead_pad; ++j) {
@@ -390,7 +396,8 @@ static void BM_ColumnTrim_Legacy(benchmark::State& state) {
     const size_t src_bytes_size = batch.arena.size();
     const bool use_simd = pad_len > 8;
     for (auto _ : state) {
-        std::vector<uint32_t> dst_offsets(kBatch + 1);
+        std::vector<uint32_t> dst_offsets;
+        raw::make_room(&dst_offsets, kBatch + 1);
         std::vector<uint8_t> dst_bytes;
         dst_bytes.reserve(src_bytes_size);
         dst_offsets[0] = 0;
@@ -426,8 +433,6 @@ static void BM_ColumnTrim_Current(benchmark::State& state) {
     const uint32_t* const src_offsets = batch.offsets.data();
     const size_t src_bytes_size = batch.arena.size();
     const char remove_char = ' ';
-    std::vector<uint32_t> dst_offsets;
-    std::vector<uint8_t> dst_bytes;
     for (auto _ : state) {
         size_t first_trimmed_row = kBatch;
         for (size_t r = 0; r < kBatch; ++r) {
@@ -447,8 +452,10 @@ static void BM_ColumnTrim_Current(benchmark::State& state) {
             benchmark::DoNotOptimize(unmodified_rows);
             continue;
         }
-        dst_offsets.resize(kBatch + 1);
-        dst_bytes.resize(src_bytes_size);
+        std::vector<uint32_t> dst_offsets;
+        raw::make_room(&dst_offsets, kBatch + 1);
+        std::vector<uint8_t> dst_bytes;
+        raw::make_room(&dst_bytes, src_bytes_size);
         uint32_t* const dst_off_ptr = dst_offsets.data();
         uint8_t* const dst_byte_ptr = dst_bytes.data();
         const size_t prefix_bytes = src_offsets[first_trimmed_row];
@@ -530,45 +537,3 @@ BENCHMARK(BM_ColumnTrim_Current)->Apply(GenerateTrimBenchArgs);
 } // namespace starrocks
 
 BENCHMARK_MAIN();
-
-// =====================================================================
-// Measured String TRIM / LTRIM / RTRIM & trim_spaces Before vs. After Results
-// (x86-64 24 x 5.0 GHz, GCC 14.3.0 -O3 -mavx2 -mbmi2 -msse4.2, 4,096 slices/batch)
-// =====================================================================
-//
-// | Family | (str_len, pad_len) | Legacy Baseline | Scalar (<false>) | Before Fast-Reject (<true>) | After Fast-Reject (<true>) | Speedup vs Legacy / Before |
-// |---|---:|---:|---:|---:|---:|---:|
-// | trim_spaces | 12/0 | 2,718 ns (16.84 Gi/s) | - | 1,680 ns (27.26 Gi/s) | 1,491 ns (30.70 Gi/s) | 1.82x / 1.13x |
-// | trim_spaces | 24/0 | 2,761 ns (33.16 Gi/s) | - | 1,665 ns (54.99 Gi/s) | 1,512 ns (60.54 Gi/s) | 1.83x / 1.10x |
-// | trim_spaces | 48/0 | 2,732 ns (67.01 Gi/s) | - | 1,738 ns (105.33 Gi/s) | 1,706 ns (107.35 Gi/s) | 1.60x / 1.02x |
-// | trim_spaces | 192/0 | 3,265 ns (224.31 Gi/s) | - | 2,366 ns (309.59 Gi/s) | 2,309 ns (317.26 Gi/s) | 1.41x / 1.02x |
-// | trim_spaces | 12/1 | 4,173 ns (10.97 Gi/s) | - | 5,093 ns (8.99 Gi/s) | 2,861 ns (16.00 Gi/s) | 1.46x / 1.78x |
-// | trim_spaces | 48/1 | 4,194 ns (43.66 Gi/s) | - | 5,096 ns (35.93 Gi/s) | 2,920 ns (62.72 Gi/s) | 1.44x / 1.75x |
-// | trim_spaces | 192/1 | 4,332 ns (169.08 Gi/s) | - | 5,069 ns (144.49 Gi/s) | 3,813 ns (192.09 Gi/s) | 1.14x / 1.33x |
-// | trim_spaces | 64/24 | 33,475 ns (7.29 Gi/s) | - | 6,419 ns (38.03 Gi/s) | 6,337 ns (38.53 Gi/s) | 5.28x / 1.01x |
-// | trim_spaces | 256/96 | 157,268 ns (6.21 Gi/s) | - | 11,488 ns (85.01 Gi/s) | 11,451 ns (85.28 Gi/s) | 13.73x / 1.00x |
-// | TrimSingleChar | 12/0 | 4,737 ns (9.66 Gi/s) | 1,716 ns (26.68 Gi/s) | 5,120 ns (8.94 Gi/s) | 1,699 ns (26.95 Gi/s) | 2.79x / 3.01x |
-// | TrimSingleChar | 24/0 | 6,649 ns (13.77 Gi/s) | 1,724 ns (53.11 Gi/s) | 5,195 ns (17.62 Gi/s) | 1,707 ns (53.62 Gi/s) | 3.90x / 3.04x |
-// | TrimSingleChar | 48/0 | 6,614 ns (27.68 Gi/s) | 1,830 ns (100.05 Gi/s) | 4,441 ns (41.24 Gi/s) | 1,851 ns (98.92 Gi/s) | 3.57x / 2.40x |
-// | TrimSingleChar | 192/0 | 6,602 ns (110.95 Gi/s) | 2,514 ns (291.35 Gi/s) | 4,426 ns (165.49 Gi/s) | 2,513 ns (291.44 Gi/s) | 2.63x / 1.76x |
-// | TrimSingleChar | 64/24 | 10,291 ns (23.72 Gi/s) | 31,295 ns (7.80 Gi/s) | 4,565 ns (53.48 Gi/s) | 4,706 ns (51.88 Gi/s) | 2.19x / 0.97x |
-// | TrimSingleChar | 256/96 | 25,524 ns (38.26 Gi/s) | 141,582 ns (6.90 Gi/s) | 10,956 ns (89.13 Gi/s) | 11,225 ns (87.00 Gi/s) | 2.27x / 0.98x |
-// | TrimAsymmetric | 48/1/0 | - | 2,609 ns (70.18 Gi/s) | 4,449 ns (41.15 Gi/s) | 3,524 ns (51.97 Gi/s) | - / 1.26x |
-// | TrimAsymmetric | 48/0/1 | - | 2,711 ns (67.55 Gi/s) | 4,446 ns (41.19 Gi/s) | 3,370 ns (54.33 Gi/s) | - / 1.32x |
-// | TrimMultiChar | 12/0 | 10,111 ns (4.53 Gi/s) | 3,550 ns (12.90 Gi/s) | 4,020 ns (11.39 Gi/s) | 3,333 ns (13.74 Gi/s) | 3.03x / 1.21x |
-// | TrimMultiChar | 24/0 | 10,064 ns (9.10 Gi/s) | 3,548 ns (25.80 Gi/s) | 6,053 ns (15.12 Gi/s) | 3,377 ns (27.11 Gi/s) | 2.98x / 1.79x |
-// | TrimMultiChar | 48/0 | 10,075 ns (18.17 Gi/s) | 3,529 ns (51.88 Gi/s) | 5,766 ns (31.76 Gi/s) | 3,345 ns (54.73 Gi/s) | 3.01x / 1.72x |
-// | TrimMultiChar | 192/0 | 10,713 ns (68.37 Gi/s) | 3,795 ns (193.00 Gi/s) | 5,687 ns (128.80 Gi/s) | 3,890 ns (188.30 Gi/s) | 2.75x / 1.46x |
-// | TrimMultiChar | 64/24 | 268,938 ns (930 Mi/s) | 64,824 ns (3.77 Gi/s) | 5,863 ns (41.64 Gi/s) | 7,336 ns (33.28 Gi/s) | 36.66x / 0.80x |
-// | TrimMultiChar | 256/96 | 1,133,772 ns (882 Mi/s) | 245,218 ns (3.98 Gi/s) | 18,009 ns (54.23 Gi/s) | 18,811 ns (51.91 Gi/s) | 60.27x / 0.96x |
-// | ColumnTrim | 12/0 | 9,402 ns (4.87 Gi/s) | - | 9,263 ns (4.94 Gi/s) | 1,204 ns (38.03 Gi/s) | 7.81x / 7.69x |
-// | ColumnTrim | 24/0 | 9,186 ns (9.97 Gi/s) | - | 8,834 ns (10.36 Gi/s) | 1,265 ns (72.39 Gi/s) | 7.26x / 6.98x |
-// | ColumnTrim | 48/0 | 9,499 ns (19.28 Gi/s) | - | 8,871 ns (20.64 Gi/s) | 1,485 ns (123.33 Gi/s) | 6.40x / 5.97x |
-// | ColumnTrim | 192/0 | 15,236 ns (48.07 Gi/s) | - | 14,767 ns (49.60 Gi/s) | 1,763 ns (415.44 Gi/s) | 8.64x / 8.38x |
-// | ColumnTrim | 12/1 | 12,721 ns (3.60 Gi/s) | - | 12,965 ns (3.53 Gi/s) | 7,938 ns (5.77 Gi/s) | 1.60x / 1.63x |
-// | ColumnTrim | 48/1 | 10,483 ns (17.47 Gi/s) | - | 10,275 ns (17.82 Gi/s) | 8,031 ns (22.80 Gi/s) | 1.31x / 1.28x |
-// | ColumnTrim | 192/1 | 15,248 ns (48.03 Gi/s) | - | 15,075 ns (48.59 Gi/s) | 14,631 ns (50.06 Gi/s) | 1.04x / 1.03x |
-// | ColumnTrim | 64/2 | 13,015 ns (18.76 Gi/s) | - | 12,869 ns (18.97 Gi/s) | 8,907 ns (27.41 Gi/s) | 1.46x / 1.44x |
-// | ColumnTrim | 64/24 | 15,881 ns (15.37 Gi/s) | - | 15,801 ns (15.45 Gi/s) | 10,502 ns (23.25 Gi/s) | 1.51x / 1.50x |
-// | ColumnTrim | 256/96 | 35,062 ns (27.85 Gi/s) | - | 34,930 ns (27.96 Gi/s) | 25,394 ns (38.46 Gi/s) | 1.38x / 1.38x |
-// =====================================================================
