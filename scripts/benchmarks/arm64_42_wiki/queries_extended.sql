@@ -55,6 +55,60 @@ PROPERTIES ("replication_num" = "1");
 INSERT INTO hits_user_dim
 SELECT DISTINCT UserID, CAST(ABS(UserID) % 4 AS INT) AS user_tier
 FROM hits;
+
+CREATE TABLE IF NOT EXISTS hits_csv_multibyte (
+    watch_id BIGINT,
+    counter_id INT,
+    event_date VARCHAR(16),
+    user_id BIGINT,
+    region_id INT,
+    adv_engine_id SMALLINT,
+    is_refresh TINYINT,
+    resolution_width SMALLINT,
+    resolution_height SMALLINT,
+    os_id SMALLINT,
+    user_agent SMALLINT,
+    url VARCHAR(1024),
+    referer VARCHAR(1024),
+    title VARCHAR(1024),
+    search_phrase VARCHAR(1024)
+) DUPLICATE KEY(watch_id)
+DISTRIBUTED BY HASH(watch_id) BUCKETS 16
+PROPERTIES ("replication_num" = "1");
+
+CREATE TABLE IF NOT EXISTS hits_arrow_preview (
+    watch_id BIGINT,
+    counter_id INT,
+    event_date VARCHAR(16),
+    user_id BIGINT,
+    region_id INT,
+    adv_engine_id SMALLINT,
+    is_refresh TINYINT,
+    resolution_width SMALLINT,
+    resolution_height SMALLINT,
+    os_id SMALLINT,
+    user_agent SMALLINT,
+    url VARCHAR(1024),
+    referer VARCHAR(1024),
+    title VARCHAR(1024),
+    search_phrase VARCHAR(1024)
+) DUPLICATE KEY(watch_id)
+DISTRIBUTED BY HASH(watch_id) BUCKETS 16
+PROPERTIES ("replication_num" = "1");
+
+CREATE TABLE IF NOT EXISTS hits_pk (
+    CounterID INT NOT NULL,
+    EventDate DATE NOT NULL,
+    UserID BIGINT NOT NULL,
+    EventTime DATETIME NOT NULL,
+    WatchID BIGINT NOT NULL,
+    RegionID INT,
+    AdvEngineID SMALLINT,
+    URL VARCHAR(1024),
+    Title VARCHAR(1024)
+) PRIMARY KEY(CounterID, EventDate, UserID, EventTime, WatchID)
+DISTRIBUTED BY HASH(UserID) BUCKETS 16
+PROPERTIES ("replication_num" = "1", "enable_persistent_index" = "true");
 -- DDL_END
 
 -- Q43: split_part forward SIMD search (Fork #4)
@@ -93,8 +147,8 @@ WHERE URL = 'http://yandex.ru/' OR Referer = 'http://yandex.ru/';
 SELECT COUNT(*) FROM hits
 WHERE URL LIKE '%google%' AND locate('search', URL) > 0;
 
--- Q52: LENGTH() / UTF8_LENGTH() & offset-only empty predicate (#82018, Fork #3)
-SELECT SUM(LENGTH(URL)), SUM(UTF8_LENGTH(Title)) FROM hits
+-- Q52: LENGTH() / CHAR_LENGTH() & offset-only empty predicate (#82018, Fork #3)
+SELECT SUM(LENGTH(URL)), SUM(CHAR_LENGTH(Title)) FROM hits
 WHERE URL <> '' AND LENGTH(Title) > 10;
 
 -- Q53: HyperLogLog merge / NDV on ARM64 NEON (#86246)

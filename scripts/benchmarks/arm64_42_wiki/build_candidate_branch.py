@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Exact 39 live PRs (36 clean upstream + 3 fork-only string PRs), ordered topologically
-# to minimize cross-PR conflicts across overlapping SIMD, string, and PersistentIndex clusters.
 PR_MERGE_ORDER: list[dict[str, str]] = [
     # Cluster 1: String length / offset_string_cmp / LIKE stack
     {"id": "UP#82018", "ref": "origin/perf/simd-count-zero-mask-strlen", "wave": "strings"},
@@ -19,8 +19,9 @@ PR_MERGE_ORDER: list[dict[str, str]] = [
     {"id": "UP#82006", "ref": "origin/perf/simd-substring-search", "wave": "strings"},
     {"id": "UP#86254", "ref": "origin/perf/simd-trim", "wave": "strings"},
     {"id": "UP#82029", "ref": "origin/perf/regexp-replace", "wave": "strings"},
-    {"id": "FORK#4", "ref": "origin/perf/split-part-substring-index", "wave": "strings"},
-    {"id": "FORK#5", "ref": "origin/perf/string-replace", "wave": "strings"},
+    # FORK#4 and FORK#5 descend from bef8fca3ff5 (perf/arm64-aggregate-rc); cherry-pick ONLY their commits!
+    {"id": "FORK#4", "ref": "origin/perf/split-part-substring-index", "wave": "strings", "cherry_pick_base": "bef8fca3ff5"},
+    {"id": "FORK#5", "ref": "origin/perf/string-replace", "wave": "strings", "cherry_pick_base": "bef8fca3ff5"},
     # Cluster 2: PersistentIndex / BloomFilter / memequal stack
     {"id": "UP#81383", "ref": "origin/neon-memequal-padded", "wave": "pk"},
     {"id": "UP#84932", "ref": "origin/consolidate_split_block_bloom_filter", "wave": "pk"},
@@ -77,59 +78,79 @@ def assemble_candidate_branch(
     pr_specs: list[dict[str, str]],
     policy: str = "drop-and-document",
 ) -> dict:
-    """Create target_branch from base_ref and merge pr_specs in order."""
+    """Assemble target_branch in an isolated temporary worktree without touching repo_dir."""
     if policy not in ("drop-and-document", "pause-and-fix"):
         raise ValueError(f"Unsupported policy: {policy}")
 
     base_sha = _run_git(repo_dir, "rev-parse", base_ref).stdout.strip()
-    _run_git(repo_dir, "checkout", "-B", target_branch, base_sha)
+    tmp_wt = Path(tempfile.mkdtemp(prefix="sr-cand-wt-"))
 
     merged_prs: list[dict[str, str]] = []
     excluded_prs: list[dict[str, str]] = []
 
-    for spec in pr_specs:
-        pr_id = spec["id"]
-        pr_ref = spec["ref"]
-        rev = _run_git(repo_dir, "rev-parse", pr_ref, check=False)
-        if rev.returncode != 0:
-            reason = f"Missing ref {pr_ref}: {rev.stderr.strip()}"
-            if policy == "pause-and-fix":
-                raise RuntimeError(f"{pr_id}: {reason}")
-            excluded_prs.append({"id": pr_id, "ref": pr_ref, "reason": reason})
-            continue
+    try:
+        _run_git(repo_dir, "worktree", "add", "--detach", str(tmp_wt), base_sha)
+        for spec in pr_specs:
+            pr_id = spec["id"]
+            pr_ref = spec["ref"]
+            rev = _run_git(tmp_wt, "rev-parse", pr_ref, check=False)
+            if rev.returncode != 0:
+                reason = f"Missing ref {pr_ref}: {rev.stderr.strip()}"
+                if policy == "pause-and-fix":
+                    raise RuntimeError(f"{pr_id}: {reason}")
+                excluded_prs.append({"id": pr_id, "ref": pr_ref, "reason": reason})
+                continue
 
-        pr_sha = rev.stdout.strip()
-        merge = _run_git(
-            repo_dir,
-            "merge",
-            "--no-ff",
-            "--no-edit",
-            "-m",
-            f"Merge {pr_id} ({pr_ref}) into {target_branch}",
-            pr_sha,
-            check=False,
-        )
-        if merge.returncode != 0:
-            conflict_lines = [
-                line for line in (merge.stdout + "\n" + merge.stderr).splitlines() if "CONFLICT" in line
-            ]
-            reason = "; ".join(conflict_lines) if conflict_lines else (merge.stderr.strip() or "Merge conflict")
-            _run_git(repo_dir, "merge", "--abort", check=False)
-            if policy == "pause-and-fix":
-                raise RuntimeError(f"Merge conflict on {pr_id} ({pr_ref}): {reason}")
-            excluded_prs.append({"id": pr_id, "ref": pr_ref, "sha": pr_sha, "reason": reason})
-            continue
+            pr_sha = rev.stdout.strip()
+            cp_base = spec.get("cherry_pick_base")
+            if cp_base:
+                pre_sha = _run_git(tmp_wt, "rev-parse", "HEAD").stdout.strip()
+                res = _run_git(tmp_wt, "cherry-pick", f"{cp_base}..{pr_sha}", check=False)
+                if res.returncode != 0:
+                    _run_git(tmp_wt, "cherry-pick", "--abort", check=False)
+                    _run_git(tmp_wt, "reset", "--hard", pre_sha, check=False)
+                    reason = res.stderr.strip() or "Cherry-pick conflict"
+                    if policy == "pause-and-fix":
+                        raise RuntimeError(f"Cherry-pick conflict on {pr_id}: {reason}")
+                    excluded_prs.append({"id": pr_id, "ref": pr_ref, "sha": pr_sha, "reason": reason})
+                    continue
+            else:
+                res = _run_git(
+                    tmp_wt,
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    "-m",
+                    f"Merge {pr_id} ({pr_ref}) into {target_branch}",
+                    pr_sha,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    conflict_lines = [
+                        line for line in (res.stdout + "\n" + res.stderr).splitlines() if "CONFLICT" in line
+                    ]
+                    reason = "; ".join(conflict_lines) if conflict_lines else (res.stderr.strip() or "Merge conflict")
+                    _run_git(tmp_wt, "merge", "--abort", check=False)
+                    if policy == "pause-and-fix":
+                        raise RuntimeError(f"Merge conflict on {pr_id} ({pr_ref}): {reason}")
+                    excluded_prs.append({"id": pr_id, "ref": pr_ref, "sha": pr_sha, "reason": reason})
+                    continue
 
-        merged_prs.append(
-            {
-                "id": pr_id,
-                "ref": pr_ref,
-                "sha": pr_sha,
-                "wave": spec.get("wave", "default"),
-            }
-        )
+            merged_prs.append(
+                {
+                    "id": pr_id,
+                    "ref": pr_ref,
+                    "sha": pr_sha,
+                    "wave": spec.get("wave", "default"),
+                }
+            )
 
-    head_sha = _run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+        head_sha = _run_git(tmp_wt, "rev-parse", "HEAD").stdout.strip()
+        _run_git(repo_dir, "branch", "-f", target_branch, head_sha)
+    finally:
+        _run_git(repo_dir, "worktree", "remove", "--force", str(tmp_wt), check=False)
+        shutil.rmtree(tmp_wt, ignore_errors=True)
+
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "base_ref": base_ref,

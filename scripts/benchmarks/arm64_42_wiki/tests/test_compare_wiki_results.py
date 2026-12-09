@@ -30,7 +30,7 @@ def test_compute_pagecache_speedup():
     assert compute_pagecache_speedup(0.0, 0.5) == 0.0
 
 
-def test_generate_wiki_report_creates_markdown_and_csv(tmp_path: Path):
+def test_generate_wiki_report_gates_both_passes_and_includes_ingestion_and_pk(tmp_path: Path):
     for variant, mult in [
         ("4.0.18", 1.3),
         ("4.1.8", 1.1),
@@ -50,22 +50,40 @@ def test_generate_wiki_report_creates_markdown_and_csv(tmp_path: Path):
                 }
             )
         )
+        # Inject a Cached-pass-only regression on Q1 in head-4.2-candidate!
+        q1_cached = 0.25 if variant == "head-4.2-candidate" else 0.10 * mult
         (vdir / "suite1_native_cached.json").write_text(
             json.dumps(
                 {
                     "pass_mode": "cached",
                     "results": {
                         "Q0": {"warmup_s": 0.1 * mult, "hot1_s": 0.05 * mult, "hot2_s": 0.05 * mult, "hot_min_s": 0.05 * mult},
-                        "Q1": {"warmup_s": 0.2 * mult, "hot1_s": 0.10 * mult, "hot2_s": 0.10 * mult, "hot_min_s": 0.10 * mult},
+                        "Q1": {"warmup_s": 0.2 * mult, "hot1_s": q1_cached, "hot2_s": q1_cached, "hot_min_s": q1_cached},
                     },
                 }
             )
         )
+        (vdir / "suite4a_csv_multibyte.json").write_text(
+            json.dumps({"runs": [{"rows_per_sec": 500000 / mult, "mb_per_sec": 120.0 / mult, "wall_s": 20.0 * mult}]})
+        )
+        (vdir / "suite4b_pk.json").write_text(
+            json.dumps(
+                {
+                    "bulk_load_rows_per_sec": 450000 / mult,
+                    "pk_index_bytes": int(4_000_000_000 * mult),
+                    "compaction_total_ms": 5000.0 * mult,
+                    "lookup_p99_ms": 1.2 * mult,
+                }
+            )
+        )
+        if variant.startswith("head-"):
+            (vdir / "suite5_arrow_preview.json").write_text(
+                json.dumps({"runs": [{"rows_per_sec": 1200000 / mult, "mb_per_sec": 280.0 / mult, "wall_s": 8.3 * mult}]})
+            )
 
-    md_path, csv_path = generate_wiki_report(tmp_path)
-    assert md_path.exists() and csv_path.exists()
+    md_path, csv_path, total_hot_regs = generate_wiki_report(tmp_path)
+    assert total_hot_regs == 1  # Caught the Pass B Cached regression on Q1!
     md = md_path.read_text()
-    assert "4.0.18" in md and "4.1.8" in md and "head-unpatched" in md and "head-4.2-candidate" in md
-    assert "PageCache Speedup" in md
-    csv_lines = csv_path.read_text().splitlines()
-    assert len(csv_lines) >= 9  # header + 4 variants * 2 queries
+    assert "Q1" in md and "Cached" in md
+    assert "Suite 4A" in md and "Suite 4B" in md and "Suite 5" in md
+    assert csv_path.exists()

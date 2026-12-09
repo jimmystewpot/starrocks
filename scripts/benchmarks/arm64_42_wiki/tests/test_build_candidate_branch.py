@@ -20,9 +20,13 @@ def test_pr_merge_order_respects_topological_dependencies_and_exclusions():
     assert ids.index("UP#82018") < ids.index("UP#86217") < ids.index("UP#86218") < ids.index("UP#86219")
     assert ids.index("UP#81383") < ids.index("UP#84932") < ids.index("UP#86251") < ids.index("UP#86253")
     assert ids.index("UP#84188") < ids.index("FORK#3")
+    # FORK#4 and FORK#5 must specify cherry_pick_base to avoid dragging 400+ stale commits
+    by_id = {p["id"]: p for p in PR_MERGE_ORDER}
+    assert by_id["FORK#4"].get("cherry_pick_base") == "bef8fca3ff5"
+    assert by_id["FORK#5"].get("cherry_pick_base") == "bef8fca3ff5"
 
 
-def test_assemble_candidate_branch_drops_conflicting_pr_cleanly(tmp_path: Path):
+def test_assemble_candidate_branch_uses_isolated_worktree_and_drops_conflicts(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -34,19 +38,19 @@ def test_assemble_candidate_branch_drops_conflicting_pr_cleanly(tmp_path: Path):
     _git(repo, "add", "shared.txt")
     _git(repo, "commit", "-m", "base")
 
-    # Clean PR branch
+    # Dirty file in main repo must remain untouched (proves isolated worktree!)
+    (repo / "untracked_wip.txt").write_text("do-not-touch\n")
+
     _git(repo, "checkout", "-b", "pr-clean", "main")
     (repo / "clean.txt").write_text("ok\n")
     _git(repo, "add", "clean.txt")
     _git(repo, "commit", "-m", "clean pr")
 
-    # Conflicting PR branch 1
     _git(repo, "checkout", "-b", "pr-c1", "main")
     (repo / "shared.txt").write_text("change-one\n")
     _git(repo, "add", "shared.txt")
     _git(repo, "commit", "-m", "conflict 1")
 
-    # Conflicting PR branch 2 (conflicts with pr-c1)
     _git(repo, "checkout", "-b", "pr-c2", "main")
     (repo / "shared.txt").write_text("change-two\n")
     _git(repo, "add", "shared.txt")
@@ -67,7 +71,7 @@ def test_assemble_candidate_branch_drops_conflicting_pr_cleanly(tmp_path: Path):
 
     assert [p["id"] for p in manifest["merged_prs"]] == ["PR#1", "PR#2"]
     assert [p["id"] for p in manifest["excluded_prs"]] == ["PR#3"]
-    assert "conflict" in manifest["excluded_prs"][0]["reason"].lower()
-    # Worktree must have zero conflict markers and clean status
-    assert _git(repo, "status", "--porcelain") == ""
-    assert "<<<<<<<" not in (repo / "shared.txt").read_text()
+    # Main repo stayed on main and kept untracked WIP intact
+    assert _git(repo, "branch", "--show-current") == "main"
+    assert (repo / "untracked_wip.txt").read_text() == "do-not-touch\n"
+    assert _git(repo, "rev-parse", "perf/test-candidate") == manifest["head_sha"]

@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 
 VARIANTS = ["4.0.18", "4.1.8", "head-unpatched", "head-4.2-candidate"]
@@ -84,8 +85,8 @@ def _load_json(path: Path) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def generate_wiki_report(results_root: Path) -> tuple[Path, Path]:
-    """Generate summary/progression_summary.md and summary/all_metrics.csv."""
+def generate_wiki_report(results_root: Path) -> tuple[Path, Path, int]:
+    """Generate summary/progression_summary.md and summary/all_metrics.csv; return total Hot regressions."""
     summary_dir = results_root / "summary"
     summary_dir.mkdir(parents=True, exist_ok=True)
     md_path = summary_dir / "progression_summary.md"
@@ -98,6 +99,7 @@ def generate_wiki_report(results_root: Path) -> tuple[Path, Path]:
     csv_rows: list[list] = [
         ["suite", "variant", "query", "cold_s", "hot_uncached_s", "hot_cached_s", "pagecache_speedup"]
     ]
+    total_hot_regressions = 0
 
     for suite_key, suite_title in SQL_SUITES:
         any_present = any((results_root / v / f"{suite_key}_uncached.json").exists() for v in VARIANTS)
@@ -112,6 +114,9 @@ def generate_wiki_report(results_root: Path) -> tuple[Path, Path]:
         md_lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
 
         per_variant_uncached: dict[str, dict] = {}
+        per_variant_cached: dict[str, dict] = {}
+        expected_keys: set[str] | None = None
+
         for variant in VARIANTS:
             unc = _load_json(results_root / variant / f"{suite_key}_uncached.json")
             cac = _load_json(results_root / variant / f"{suite_key}_cached.json")
@@ -119,7 +124,14 @@ def generate_wiki_report(results_root: Path) -> tuple[Path, Path]:
                 continue
             unc_res = unc.get("results", {})
             cac_res = cac.get("results", {}) if cac else {}
+            if expected_keys is None:
+                expected_keys = set(unc_res.keys())
+            elif set(unc_res.keys()) != expected_keys:
+                raise ValueError(f"Query set mismatch in {suite_key} for {variant}")
+
             per_variant_uncached[variant] = unc_res
+            if cac_res:
+                per_variant_cached[variant] = cac_res
 
             cold_vals = [float(v.get("cold_s", 0.0)) for v in unc_res.values()]
             hot_unc_vals = [float(v.get("hot_min_s", 0.0)) for v in unc_res.values()]
@@ -153,32 +165,72 @@ def generate_wiki_report(results_root: Path) -> tuple[Path, Path]:
                     ]
                 )
 
-        if "head-unpatched" in per_variant_uncached and "head-4.2-candidate" in per_variant_uncached:
-            gate = evaluate_regression_gate(
-                per_variant_uncached["head-unpatched"],
-                per_variant_uncached["head-4.2-candidate"],
-            )
-            md_lines.append("")
-            md_lines.append(
-                f"**Regression Gate (`head-unpatched` → `head-4.2-candidate`):** "
-                f"{len(gate['hot_regressions'])} Hot regressions (>3% & >10ms), "
-                f"{len(gate['cold_warnings'])} Cold warnings (>10%)."
-            )
+        # Gate BOTH Pass A (Uncached) and Pass B (Cached)
+        for label, bucket in [("Uncached", per_variant_uncached), ("Cached", per_variant_cached)]:
+            if "head-unpatched" in bucket and "head-4.2-candidate" in bucket:
+                gate = evaluate_regression_gate(bucket["head-unpatched"], bucket["head-4.2-candidate"])
+                total_hot_regressions += len(gate["hot_regressions"])
+                md_lines.append("")
+                md_lines.append(
+                    f"**Regression Gate ({label}, `head-unpatched` → `head-4.2-candidate`):** "
+                    f"{len(gate['hot_regressions'])} Hot regressions (>3% & >10ms), "
+                    f"{len(gate['cold_warnings'])} Cold warnings (>10%)."
+                )
+                for reg in gate["hot_regressions"]:
+                    md_lines.append(
+                        f"- REGRESSION ({label}) `{reg['query']}`: {reg['base_hot_s']:.4f}s → {reg['cand_hot_s']:.4f}s (+{reg['delta_ms']}ms / +{reg['rel_pct']}%)"
+                    )
+                for warn in gate["cold_warnings"]:
+                    md_lines.append(
+                        f"- Cold Warning ({label}) `{warn['query']}`: {warn['base_cold_s']:.4f}s → {warn['cand_cold_s']:.4f}s (+{warn['rel_pct']}%)"
+                    )
+        md_lines.append("")
+
+    # Suite 4A: Multi-Byte CSV Stream Load
+    if any((results_root / v / "suite4a_csv_multibyte.json").exists() for v in VARIANTS):
+        md_lines.extend(["## Suite 4A: Multi-Byte CSV Stream Load", "", "| Variant | Best Wall (s) | Rows/s | MB/s |", "| :--- | ---: | ---: | ---: |"])
+        for v in VARIANTS:
+            d = _load_json(results_root / v / "suite4a_csv_multibyte.json")
+            if d and d.get("runs"):
+                best = min(d["runs"], key=lambda r: r["wall_s"])
+                md_lines.append(f"| `{v}` | {best['wall_s']:.2f} | {best['rows_per_sec']:.0f} | {best['mb_per_sec']:.1f} |")
+        md_lines.append("")
+
+    # Suite 4B: Primary Key 80M Bulk Load, Compaction & Point Lookups
+    if any((results_root / v / "suite4b_pk.json").exists() for v in VARIANTS):
+        md_lines.extend(["## Suite 4B: Primary Key Bulk Load, Compaction & Point Lookups", "", "| Variant | 80M Load (rows/s) | PK Index (GB) | Compaction (ms) | Lookup p99 (ms) |", "| :--- | ---: | ---: | ---: | ---: |"])
+        for v in VARIANTS:
+            d = _load_json(results_root / v / "suite4b_pk.json")
+            if d:
+                gb = d.get("pk_index_bytes", 0) / (1024**3)
+                md_lines.append(f"| `{v}` | {d.get('bulk_load_rows_per_sec', 0):.0f} | {gb:.2f} | {d.get('compaction_total_ms', 0):.1f} | {d.get('lookup_p99_ms', 0):.2f} |")
+        md_lines.append("")
+
+    # Suite 5: Arrow IPC Stream Load Technology Preview
+    if any((results_root / v / "suite5_arrow_preview.json").exists() for v in VARIANTS):
+        md_lines.extend(["## Suite 5: Apache Arrow IPC Stream Load (4.2 Technology Preview)", "", "| Variant | Best Wall (s) | Rows/s | MB/s |", "| :--- | ---: | ---: | ---: |"])
+        for v in VARIANTS:
+            d = _load_json(results_root / v / "suite5_arrow_preview.json")
+            if d and d.get("runs"):
+                best = min(d["runs"], key=lambda r: r["wall_s"])
+                md_lines.append(f"| `{v}` | {best['wall_s']:.2f} | {best['rows_per_sec']:.0f} | {best['mb_per_sec']:.1f} |")
         md_lines.append("")
 
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(csv_rows)
 
-    return md_path, csv_path
+    return md_path, csv_path, total_hot_regressions
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compare ARM64 4.0->4.2 benchmark results and emit wiki report")
     parser.add_argument("--results-dir", type=Path, required=True)
     args = parser.parse_args()
-    md_path, csv_path = generate_wiki_report(args.results_dir)
-    print(f"Wrote {md_path} and {csv_path}")
+    md_path, csv_path, hot_regs = generate_wiki_report(args.results_dir)
+    print(f"Wrote {md_path} and {csv_path} (hot_regressions={hot_regs})")
+    if hot_regs > 0:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
