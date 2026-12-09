@@ -16,9 +16,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -116,6 +119,81 @@ inline uint32_t length_in_range_mask(const uint32_t* offsets, size_t base, uint3
 #else
     uint32_t len = offsets[base + 1] - offsets[base];
     return (len >= min_len && len <= max_len) ? 1u : 0u;
+#endif
+}
+
+// Convert kStringLenSimdWidth bytes at ptr into a kStringLenSimdWidth-bit mask
+// where bit i is 1 iff ptr[i] != 0. Reads strictly kStringLenSimdWidth bytes.
+inline uint32_t nonzero_byte_mask_len_width(const uint8_t* ptr) {
+#if defined(__AVX2__)
+    uint64_t w;
+    std::memcpy(&w, ptr, sizeof(uint64_t));
+    if (w == 0) {
+        return 0u;
+    }
+    __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr));
+    __m128i eq_zero = _mm_cmpeq_epi8(v, _mm_setzero_si128());
+    return (~static_cast<uint32_t>(_mm_movemask_epi8(eq_zero))) & 0xFFu;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    uint64_t w;
+    std::memcpy(&w, ptr, sizeof(uint64_t));
+    if (w == 0) {
+        return 0u;
+    }
+    uint8x8_t v = vcreate_u8(w);
+    uint8x8_t nz = vtst_u8(v, v);
+    static constexpr uint8_t kW[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    return vaddv_u8(vand_u8(nz, vld1_u8(kW)));
+#else
+    return ptr[0] != 0 ? 1u : 0u;
+#endif
+}
+
+// Compare the interior bytes [8, pat_len - 8) of two strings of length pat_len > 32
+// whose 8-byte head [0, 8) and 8-byte tail [pat_len - 8, pat_len) have already matched.
+inline bool memequal_interior_gt32(const char* cand, const char* pat_data, size_t pat_len) {
+#if defined(__AVX2__) || defined(__SSE2__)
+    size_t off = 8;
+    while (off + 16 <= pat_len - 8) {
+        __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cand + off));
+        __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pat_data + off));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) != 0xffff) {
+            return false;
+        }
+        off += 16;
+    }
+    if (off < pat_len - 8) {
+        size_t tail = pat_len - 24;
+        __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cand + tail));
+        __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pat_data + tail));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) != 0xffff) {
+            return false;
+        }
+    }
+    return true;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const auto* c = reinterpret_cast<const uint8_t*>(cand);
+    const auto* p = reinterpret_cast<const uint8_t*>(pat_data);
+    size_t off = 8;
+    while (off + 16 <= pat_len - 8) {
+        uint8x16_t a = vld1q_u8(c + off);
+        uint8x16_t b = vld1q_u8(p + off);
+        if (vmaxvq_u8(veorq_u8(a, b)) != 0) {
+            return false;
+        }
+        off += 16;
+    }
+    if (off < pat_len - 8) {
+        size_t tail = pat_len - 24;
+        uint8x16_t a = vld1q_u8(c + tail);
+        uint8x16_t b = vld1q_u8(p + tail);
+        if (vmaxvq_u8(veorq_u8(a, b)) != 0) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return std::memcmp(cand + 8, pat_data + 8, pat_len - 16) == 0;
 #endif
 }
 
