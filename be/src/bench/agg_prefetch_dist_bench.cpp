@@ -102,6 +102,8 @@ using PhmapInt64Set = phmap::flat_hash_set<int64_t, StdHashWithSeed<int64_t, see
 
 using PhmapInt64SetWrapper = AggHashSetOfOneNumberKey<TYPE_BIGINT, PhmapInt64Set<PhmapSeed1>>;
 
+using PhmapFixedSize16Wrapper = AggHashMapWithSerializedKeyFixedSize<FixedSize16SliceAggHashMap<PhmapSeed1>>;
+
 enum class Pattern : int {
     Random = 0,     // uniform random over [0, target_size)
     Clustered64 = 1 // run-length 64 over the same range (consecutive-keys shape)
@@ -111,6 +113,7 @@ struct BenchAllocateState {
     HashTableKeyAllocator* allocator;
     AggDataPtr operator()(std::nullptr_t) { return allocator->allocate_null_key_data(); }
     AggDataPtr operator()(int64_t /*key*/) { return allocator->allocate(); }
+    AggDataPtr operator()(const SliceKey16& /*key*/) { return allocator->allocate(); }
 };
 
 class Int64ChunkStream {
@@ -374,6 +377,172 @@ static void BM_PrefetchProbeSet(benchmark::State& state) {
 }
 
 // ============================================================================
+// FixedSize16 variant: 4 x INT32 serialized fixed-size key (ClickBench Q35
+// shape: GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3).
+// ============================================================================
+class FixedSize16ChunkStream {
+public:
+    FixedSize16ChunkStream(int64_t num_rows, int64_t key_universe_size, Pattern p, uint64_t seed)
+            : _num_rows(num_rows), _universe(key_universe_size) {
+        std::mt19937_64 rng(seed);
+        std::uniform_int_distribution<int32_t> uni(0, _universe > 0 ? static_cast<int32_t>(_universe - 1) : 0);
+        const int64_t num_chunks = (num_rows + kBenchChunkSize - 1) / kBenchChunkSize;
+        _chunks.reserve(num_chunks);
+        for (int64_t c = 0; c < num_chunks; ++c) {
+            Columns cols;
+            cols.reserve(4);
+            auto c0 = Int32Column::create();
+            auto c1 = Int32Column::create();
+            auto c2 = Int32Column::create();
+            auto c3 = Int32Column::create();
+            auto& d0 = c0->get_data();
+            auto& d1 = c1->get_data();
+            auto& d2 = c2->get_data();
+            auto& d3 = c3->get_data();
+            d0.resize(kBenchChunkSize);
+            d1.resize(kBenchChunkSize);
+            d2.resize(kBenchChunkSize);
+            d3.resize(kBenchChunkSize);
+            switch (p) {
+            case Pattern::Random:
+                for (int i = 0; i < kBenchChunkSize; ++i) {
+                    const int32_t v = uni(rng);
+                    d0[i] = v;
+                    d1[i] = v - 1;
+                    d2[i] = v - 2;
+                    d3[i] = v - 3;
+                }
+                break;
+            case Pattern::Clustered64: {
+                int32_t current = uni(rng);
+                for (int i = 0; i < kBenchChunkSize; ++i) {
+                    if (i > 0 && i % 64 == 0) current = uni(rng);
+                    d0[i] = current;
+                    d1[i] = current - 1;
+                    d2[i] = current - 2;
+                    d3[i] = current - 3;
+                }
+                break;
+            }
+            }
+            cols.emplace_back(std::move(c0));
+            cols.emplace_back(std::move(c1));
+            cols.emplace_back(std::move(c2));
+            cols.emplace_back(std::move(c3));
+            _chunks.emplace_back(std::move(cols));
+        }
+    }
+
+    static std::vector<Columns> build_distinct_keys(int64_t universe_size) {
+        std::vector<int32_t> all(universe_size);
+        for (int64_t i = 0; i < universe_size; ++i) all[i] = static_cast<int32_t>(i);
+        std::mt19937_64 rng(0xC0FFEEC0FFEEC0FFULL);
+        std::shuffle(all.begin(), all.end(), rng);
+        std::vector<Columns> chunks;
+        const int64_t num_chunks = (universe_size + kBenchChunkSize - 1) / kBenchChunkSize;
+        chunks.reserve(num_chunks);
+        for (int64_t c = 0; c < num_chunks; ++c) {
+            Columns cols;
+            cols.reserve(4);
+            auto c0 = Int32Column::create();
+            auto c1 = Int32Column::create();
+            auto c2 = Int32Column::create();
+            auto c3 = Int32Column::create();
+            auto& d0 = c0->get_data();
+            auto& d1 = c1->get_data();
+            auto& d2 = c2->get_data();
+            auto& d3 = c3->get_data();
+            d0.resize(kBenchChunkSize);
+            d1.resize(kBenchChunkSize);
+            d2.resize(kBenchChunkSize);
+            d3.resize(kBenchChunkSize);
+            for (int i = 0; i < kBenchChunkSize; ++i) {
+                const int64_t idx = c * kBenchChunkSize + i;
+                const int32_t v = idx < universe_size ? all[idx] : all[idx % universe_size];
+                d0[i] = v;
+                d1[i] = v - 1;
+                d2[i] = v - 2;
+                d3[i] = v - 3;
+            }
+            cols.emplace_back(std::move(c0));
+            cols.emplace_back(std::move(c1));
+            cols.emplace_back(std::move(c2));
+            cols.emplace_back(std::move(c3));
+            chunks.emplace_back(std::move(cols));
+        }
+        return chunks;
+    }
+
+    const std::vector<Columns>& chunks() const { return _chunks; }
+
+private:
+    int64_t _num_rows;
+    int64_t _universe;
+    std::vector<Columns> _chunks;
+};
+
+static void BM_PrefetchProbeFixedSize16(benchmark::State& state) {
+    const int32_t distance = static_cast<int32_t>(state.range(0));
+    const int64_t target_size = state.range(1);
+    const Pattern pattern = static_cast<Pattern>(state.range(2));
+
+    config::agg_hash_map_prefetch_dist = distance;
+
+    BenchSuite suite;
+    suite.SetUp();
+
+    auto wrapper = std::make_unique<PhmapFixedSize16Wrapper>(kBenchChunkSize, suite._agg_stat.get());
+    wrapper->fixed_byte_size = 16;
+    wrapper->has_null_column = false;
+    HashTableKeyAllocator allocator;
+    allocator.aggregate_key_size = sizeof(SliceKey16);
+    allocator.pool = suite._mem_pool.get();
+    BenchAllocateState alloc{&allocator};
+    Buffer<AggDataPtr> agg_states(kBenchChunkSize);
+
+    const auto prefill_chunks = FixedSize16ChunkStream::build_distinct_keys(target_size);
+    for (const auto& key_columns : prefill_chunks) {
+        wrapper->build_hash_map(kBenchChunkSize, key_columns, suite._mem_pool.get(), alloc, &agg_states);
+    }
+    const size_t prefilled = wrapper->hash_map.size();
+
+    FixedSize16ChunkStream timed_stream(kTimedRowsPerCombo, target_size, pattern, 0xBEEFCAFE);
+    for (const auto& key_columns : timed_stream.chunks()) {
+        for (const auto& chunk_col : key_columns) {
+            const auto* col = down_cast<const Int32Column*>(chunk_col.get());
+            benchmark::DoNotOptimize(col->immutable_data().data());
+        }
+    }
+
+    int64_t total_rows = 0;
+    for (auto _ : state) {
+        for (const auto& key_columns : timed_stream.chunks()) {
+            wrapper->build_hash_map(kBenchChunkSize, key_columns, suite._mem_pool.get(), alloc, &agg_states);
+            total_rows += kBenchChunkSize;
+        }
+        benchmark::DoNotOptimize(agg_states.data());
+        benchmark::ClobberMemory();
+    }
+
+    const size_t post_size = wrapper->hash_map.size();
+
+    state.counters["distance"] = distance;
+    state.counters["target_size"] = target_size;
+    state.counters["pattern"] = static_cast<int>(pattern);
+    state.counters["prefilled"] = prefilled;
+    state.counters["post_size"] = post_size;
+    state.counters["hash_table_bytes"] = hash_table_bytes(wrapper.get());
+    state.counters["resident_bytes"] = resident_bucket_bytes(wrapper->hash_map);
+    state.counters["bucket_count"] = wrapper->hash_map.capacity();
+    state.counters["rows_per_iter"] = kTimedRowsPerCombo;
+    attach_cpu_cache_counters(state);
+    state.SetItemsProcessed(total_rows);
+
+    wrapper.reset();
+    suite.TearDown();
+}
+
+// ============================================================================
 // Argument matrix
 // ============================================================================
 // Distances: 0 (no SW prefetch via guard) + 4 / 8 / 16 / 24 / 32 sweep.
@@ -403,6 +572,7 @@ static void RegisterArgs(benchmark::Benchmark* b) {
 
 BENCHMARK(BM_PrefetchProbe)->Apply(RegisterArgs)->Unit(benchmark::kMillisecond);
 BENCHMARK(BM_PrefetchProbeSet)->Apply(RegisterArgs)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_PrefetchProbeFixedSize16)->Apply(RegisterArgs)->Unit(benchmark::kMillisecond);
 
 } // namespace starrocks
 
