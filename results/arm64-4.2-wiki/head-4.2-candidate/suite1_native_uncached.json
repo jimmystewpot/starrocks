@@ -1,0 +1,351 @@
+{
+  "pass_mode": "uncached",
+  "timestamp_utc": "2026-12-09T06:20:30.241382+00:00",
+  "query_count": 43,
+  "results": {
+    "Q0": {
+      "hot1_s": 0.029262,
+      "hot2_s": 0.030469,
+      "hot_min_s": 0.029262,
+      "rows": 1,
+      "result_hash": "9bd783a3adba2207",
+      "cold_s": 0.051813
+    },
+    "Q1": {
+      "hot1_s": 0.033912,
+      "hot2_s": 0.035228,
+      "hot_min_s": 0.033912,
+      "rows": 1,
+      "result_hash": "9190da67bc775a42",
+      "cold_s": 0.086648
+    },
+    "Q2": {
+      "hot1_s": 0.066903,
+      "hot2_s": 0.063339,
+      "hot_min_s": 0.063339,
+      "rows": 1,
+      "result_hash": "f1ad58a7db7726c1",
+      "cold_s": 0.212066
+    },
+    "Q3": {
+      "hot1_s": 0.122077,
+      "hot2_s": 0.1206,
+      "hot_min_s": 0.1206,
+      "rows": 1,
+      "result_hash": "b7426c9dee7f802e",
+      "cold_s": 0.885484
+    },
+    "Q4": {
+      "hot1_s": 0.23463,
+      "hot2_s": 0.226428,
+      "hot_min_s": 0.226428,
+      "rows": 1,
+      "result_hash": "ac863e1ad7e54a4e",
+      "cold_s": 1.069515
+    },
+    "Q5": {
+      "hot1_s": 0.418431,
+      "hot2_s": 0.393432,
+      "hot_min_s": 0.393432,
+      "rows": 1,
+      "result_hash": "79b7b36dfbe30bbc",
+      "cold_s": 0.860756
+    },
+    "Q6": {
+      "hot1_s": 0.006203,
+      "hot2_s": 0.003895,
+      "hot_min_s": 0.003895,
+      "rows": 1,
+      "result_hash": "371ff8fcbd4b9915",
+      "cold_s": 0.037031
+    },
+    "Q7": {
+      "hot1_s": 0.031885,
+      "hot2_s": 0.033157,
+      "hot_min_s": 0.031885,
+      "rows": 18,
+      "result_hash": "c86bca23c537027b",
+      "cold_s": 0.070695
+    },
+    "Q8": {
+      "hot1_s": 0.30126,
+      "hot2_s": 0.314902,
+      "hot_min_s": 0.30126,
+      "rows": 10,
+      "result_hash": "c930e3c2dbd98dc8",
+      "cold_s": 1.082761
+    },
+    "Q9": {
+      "hot1_s": 0.489045,
+      "hot2_s": 0.482118,
+      "hot_min_s": 0.482118,
+      "rows": 10,
+      "result_hash": "cad13bf87b08f9c9",
+      "cold_s": 1.471472
+    },
+    "Q10": {
+      "hot1_s": 0.243986,
+      "hot2_s": 0.22245,
+      "hot_min_s": 0.22245,
+      "rows": 10,
+      "result_hash": "2bde2ffefc0f6125",
+      "cold_s": 0.917172
+    },
+    "Q11": {
+      "hot1_s": 0.247115,
+      "hot2_s": 0.247211,
+      "hot_min_s": 0.247115,
+      "rows": 10,
+      "result_hash": "9fdeba253d442027",
+      "cold_s": 0.968609
+    },
+    "Q12": {
+      "hot1_s": 0.330028,
+      "hot2_s": 0.308048,
+      "hot_min_s": 0.308048,
+      "rows": 10,
+      "result_hash": "cddab0712049b022",
+      "cold_s": 0.643971
+    },
+    "Q13": {
+      "hot1_s": 0.503909,
+      "hot2_s": 0.490555,
+      "hot_min_s": 0.490555,
+      "rows": 10,
+      "result_hash": "0e3543d2a9b75577",
+      "cold_s": 1.495923
+    },
+    "Q14": {
+      "hot1_s": 0.342178,
+      "hot2_s": 0.337305,
+      "hot_min_s": 0.337305,
+      "rows": 10,
+      "result_hash": "85efa5063b5ee81d",
+      "cold_s": 0.685786
+    },
+    "Q15": {
+      "hot1_s": 0.241033,
+      "hot2_s": 0.234991,
+      "hot_min_s": 0.234991,
+      "rows": 10,
+      "result_hash": "d6a9a352c3670c12",
+      "cold_s": 0.878115
+    },
+    "Q16": {
+      "hot1_s": 0.553997,
+      "hot2_s": 0.562519,
+      "hot_min_s": 0.553997,
+      "rows": 10,
+      "result_hash": "05e450bd161ae956",
+      "cold_s": 1.468855
+    },
+    "Q17": {
+      "hot1_s": 0.02422,
+      "hot2_s": 0.025084,
+      "hot_min_s": 0.02422,
+      "rows": 10,
+      "result_hash": "2396955dc7a356e4",
+      "cold_s": 0.060471
+    },
+    "Q18": {
+      "hot1_s": 0.828513,
+      "hot2_s": 0.821857,
+      "hot_min_s": 0.821857,
+      "rows": 10,
+      "result_hash": "3dc064824ff3116b",
+      "cold_s": 2.373966
+    },
+    "Q19": {
+      "hot1_s": 0.006316,
+      "hot2_s": 0.006818,
+      "hot_min_s": 0.006316,
+      "rows": 4,
+      "result_hash": "6da128a21dc82e91",
+      "cold_s": 0.013232
+    },
+    "Q20": {
+      "hot1_s": 0.440781,
+      "hot2_s": 0.446529,
+      "hot_min_s": 0.440781,
+      "rows": 1,
+      "result_hash": "50521e7022a8617c",
+      "cold_s": 4.988565
+    },
+    "Q21": {
+      "hot1_s": 0.512056,
+      "hot2_s": 0.530689,
+      "hot_min_s": 0.512056,
+      "rows": 10,
+      "result_hash": "e714828d898c6ed3",
+      "cold_s": 5.581991
+    },
+    "Q22": {
+      "hot1_s": 1.066467,
+      "hot2_s": 1.064317,
+      "hot_min_s": 1.064317,
+      "rows": 10,
+      "result_hash": "89584aa036ea1970",
+      "cold_s": 6.070843
+    },
+    "Q23": {
+      "hot1_s": 1.721683,
+      "hot2_s": 1.61819,
+      "hot_min_s": 1.61819,
+      "rows": 10,
+      "result_hash": "3d5e6e6a0185e6e4",
+      "cold_s": 7.759292
+    },
+    "Q24": {
+      "hot1_s": 0.042967,
+      "hot2_s": 0.041299,
+      "hot_min_s": 0.041299,
+      "rows": 10,
+      "result_hash": "8293c66b854b1b90",
+      "cold_s": 0.455561
+    },
+    "Q25": {
+      "hot1_s": 0.109307,
+      "hot2_s": 0.103392,
+      "hot_min_s": 0.103392,
+      "rows": 10,
+      "result_hash": "ab02bbbecf167232",
+      "cold_s": 0.622996
+    },
+    "Q26": {
+      "hot1_s": 0.043995,
+      "hot2_s": 0.043383,
+      "hot_min_s": 0.043383,
+      "rows": 10,
+      "result_hash": "4d69cc25a62d7550",
+      "cold_s": 0.435267
+    },
+    "Q27": {
+      "hot1_s": 0.575947,
+      "hot2_s": 0.572054,
+      "hot_min_s": 0.572054,
+      "rows": 25,
+      "result_hash": "789d142bee4e3463",
+      "cold_s": 5.036824
+    },
+    "Q28": {
+      "hot1_s": 4.214354,
+      "hot2_s": 4.185764,
+      "hot_min_s": 4.185764,
+      "rows": 25,
+      "result_hash": "1fc88cc7417c6ccc",
+      "cold_s": 4.461778
+    },
+    "Q29": {
+      "hot1_s": 0.066106,
+      "hot2_s": 0.064175,
+      "hot_min_s": 0.064175,
+      "rows": 1,
+      "result_hash": "8f30e7a40c447be5",
+      "cold_s": 0.231304
+    },
+    "Q30": {
+      "hot1_s": 0.394172,
+      "hot2_s": 0.400869,
+      "hot_min_s": 0.394172,
+      "rows": 10,
+      "result_hash": "67492c4fed898c9f",
+      "cold_s": 1.38649
+    },
+    "Q31": {
+      "hot1_s": 0.424243,
+      "hot2_s": 0.409166,
+      "hot_min_s": 0.409166,
+      "rows": 10,
+      "result_hash": "c76fa18e1992c959",
+      "cold_s": 3.021398
+    },
+    "Q32": {
+      "hot1_s": 1.347237,
+      "hot2_s": 1.378128,
+      "hot_min_s": 1.347237,
+      "rows": 10,
+      "result_hash": "470ce065cad98212",
+      "cold_s": 2.554094
+    },
+    "Q33": {
+      "hot1_s": 1.831758,
+      "hot2_s": 1.765403,
+      "hot_min_s": 1.765403,
+      "rows": 10,
+      "result_hash": "3bc5adc5edeb57dc",
+      "cold_s": 5.262654
+    },
+    "Q34": {
+      "hot1_s": 1.651208,
+      "hot2_s": 1.785443,
+      "hot_min_s": 1.651208,
+      "rows": 10,
+      "result_hash": "74a75ea3d54f583b",
+      "cold_s": 5.338042
+    },
+    "Q35": {
+      "hot1_s": 0.353643,
+      "hot2_s": 0.331367,
+      "hot_min_s": 0.331367,
+      "rows": 10,
+      "result_hash": "b485f447d13fd4a1",
+      "cold_s": 0.661819
+    },
+    "Q36": {
+      "hot1_s": 0.044459,
+      "hot2_s": 0.043576,
+      "hot_min_s": 0.043576,
+      "rows": 10,
+      "result_hash": "4aab19c8b96098c2",
+      "cold_s": 0.312558
+    },
+    "Q37": {
+      "hot1_s": 0.042382,
+      "hot2_s": 0.040506,
+      "hot_min_s": 0.040506,
+      "rows": 10,
+      "result_hash": "30211a4bd778af0e",
+      "cold_s": 0.298899
+    },
+    "Q38": {
+      "hot1_s": 0.03681,
+      "hot2_s": 0.039166,
+      "hot_min_s": 0.03681,
+      "rows": 10,
+      "result_hash": "c89bff541789dd78",
+      "cold_s": 0.30419
+    },
+    "Q39": {
+      "hot1_s": 0.073878,
+      "hot2_s": 0.070428,
+      "hot_min_s": 0.070428,
+      "rows": 10,
+      "result_hash": "ce0f680fbdacff50",
+      "cold_s": 0.63992
+    },
+    "Q40": {
+      "hot1_s": 0.028187,
+      "hot2_s": 0.026342,
+      "hot_min_s": 0.026342,
+      "rows": 10,
+      "result_hash": "49d4bfbe3aa5a094",
+      "cold_s": 0.095383
+    },
+    "Q41": {
+      "hot1_s": 0.029258,
+      "hot2_s": 0.028593,
+      "hot_min_s": 0.028593,
+      "rows": 10,
+      "result_hash": "ca287edff874928e",
+      "cold_s": 0.101619
+    },
+    "Q42": {
+      "hot1_s": 0.14498,
+      "hot2_s": 0.145312,
+      "hot_min_s": 0.14498,
+      "rows": 10,
+      "result_hash": "2596f50a0e1bf3d3",
+      "cold_s": 0.190331
+    }
+  }
+}

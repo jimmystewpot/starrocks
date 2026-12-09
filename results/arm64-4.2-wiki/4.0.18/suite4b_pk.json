@@ -1,0 +1,11 @@
+{
+  "bulk_load_s": 39.771,
+  "bulk_load_rows_per_sec": 2011533.36,
+  "pk_index_bytes": 3269611536,
+  "upsert_20m_s": 12.219,
+  "compaction_events": 0,
+  "compaction_total_ms": 0,
+  "lookup_count": 1000,
+  "lookup_p50_ms": 4.767,
+  "lookup_p99_ms": 10.715
+}

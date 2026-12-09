@@ -1,0 +1,28 @@
+{
+  "runs": [
+    {
+      "format": "csv",
+      "wall_s": 9.0938,
+      "loaded_rows": 10000000,
+      "load_bytes": 1918482814,
+      "rows_per_sec": 1099653.66,
+      "mb_per_sec": 201.19
+    },
+    {
+      "format": "csv",
+      "wall_s": 6.7733,
+      "loaded_rows": 10000000,
+      "load_bytes": 1918482814,
+      "rows_per_sec": 1476394.95,
+      "mb_per_sec": 270.12
+    },
+    {
+      "format": "csv",
+      "wall_s": 6.8374,
+      "loaded_rows": 10000000,
+      "load_bytes": 1918482814,
+      "rows_per_sec": 1462537.67,
+      "mb_per_sec": 267.59
+    }
+  ]
+}

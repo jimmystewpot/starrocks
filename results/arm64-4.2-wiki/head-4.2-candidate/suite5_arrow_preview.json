@@ -1,0 +1,28 @@
+{
+  "runs": [
+    {
+      "format": "arrow",
+      "wall_s": 9.1197,
+      "loaded_rows": 10000000,
+      "load_bytes": 1797519616,
+      "rows_per_sec": 1096530.62,
+      "mb_per_sec": 187.97
+    },
+    {
+      "format": "arrow",
+      "wall_s": 4.1534,
+      "loaded_rows": 10000000,
+      "load_bytes": 1797519616,
+      "rows_per_sec": 2407659.77,
+      "mb_per_sec": 412.73
+    },
+    {
+      "format": "arrow",
+      "wall_s": 4.8052,
+      "loaded_rows": 10000000,
+      "load_bytes": 1797519616,
+      "rows_per_sec": 2081090.46,
+      "mb_per_sec": 356.75
+    }
+  ]
+}
