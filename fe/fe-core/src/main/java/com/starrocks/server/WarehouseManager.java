@@ -93,6 +93,10 @@ public class WarehouseManager implements Writable {
     }
 
     public void initDefaultWarehouse() {
+        if (Config.enable_multi_warehouse && this.getClass() == WarehouseManager.class) {
+            throw new Error("Config.enable_multi_warehouse=true requires the multi-warehouse extension "
+                    + "(starrocks-warehouse-ext.jar) in ext_dir, but stock WarehouseManager was loaded");
+        }
         // gen a default warehouse
         // Be sure to make this initialization idempotent, the upper level may invoke it multiple times without
         // knowing it is initialized or not.
@@ -543,6 +547,11 @@ public class WarehouseManager implements Writable {
 
     public void load(SRMetaBlockReader reader)
             throws SRMetaBlockEOFException, IOException, SRMetaBlockException {
+        if (reader != null && reader.getHeader() != null && reader.getHeader().getNumJson() > 0) {
+            throw new SRMetaBlockException("Image contains persisted warehouse metadata, but "
+                    + "enable_multi_warehouse=false. Set enable_multi_warehouse=true or drop "
+                    + "non-default warehouses before disabling.");
+        }
         // Create the default warehouse during the WarehouseManager::load() invoked by loadImage()
         // The default_warehouse is not persisted through WarehouseManager::save(), but some of the image loads and
         // postImageLoad actions may depend on default_warehouse to perform actions.
@@ -559,6 +568,35 @@ public class WarehouseManager implements Writable {
 
     public List<WarehouseEventListener> getWarehouseListeners() {
         return warehouseEventListeners;
+    }
+
+    /**
+     * Guard token held while attaching a compute node or backend to a warehouse until the node
+     * addition is published via {@code EditLog}, serializing against concurrent {@code DROP WAREHOUSE}.
+     */
+    @FunctionalInterface
+    public interface NodeAttachGuard extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    public static final NodeAttachGuard NO_OP_NODE_ATTACH_GUARD = () -> { };
+
+    /**
+     * Returns {@code true} while a {@code CREATE WAREHOUSE} operation is in progress between
+     * creating the StarMgr worker group and committing/publishing the warehouse in FE metadata.
+     * Used by {@code StarMgrMetaSyncer} to avoid deleting in-flight worker groups as orphans.
+     */
+    public boolean isWarehouseCreationInProgress() {
+        return false;
+    }
+
+    /**
+     * Acquires a shared guard preventing concurrent {@code DROP WAREHOUSE} from removing a warehouse
+     * between node warehouse resolution and {@code EditLog} persistence.
+     */
+    public NodeAttachGuard acquireNodeAttachGuard() {
+        return NO_OP_NODE_ATTACH_GUARD;
     }
 
     public ComputeResourceProvider getComputeResourceProvider() {

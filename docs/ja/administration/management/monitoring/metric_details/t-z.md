@@ -286,4 +286,39 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: カウント
 - Description: 実行を待機している累積コンパクションタスクの数。
 
+## `warehouse_query_queue_max_slots`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`
+- 説明: 共有データマルチ Warehouse モード専用。対象 Warehouse のクエリキューに設定されている最大スロット数（`starrocks_fe_warehouse_query_queue_max_slots` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。Query Queue V2（`enable_query_queue_v2`）が無効、またはスロット容量が未初期化の場合は `0` を返します。
+
+## `warehouse_query_queue_oldest_pending_wait_sec`
+
+- 単位: 秒
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`
+- 説明: 共有データマルチ Warehouse モード専用。対象 Warehouse のクエリキューで最も長く待機しているクエリの待機時間（秒、`starrocks_fe_warehouse_query_queue_oldest_pending_wait_sec` として公開）。待機中のクエリがない場合は `0.0` を返します。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。クエリキューのスケジューリングは Leader FE で実行されるため、Leader 以外の FE では `0.0` を報告します。
+
+## `warehouse_query_queue_pending`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`
+- 説明: 共有データマルチ Warehouse モード専用。対象 Warehouse のクエリキューで待機中のクエリ数（`starrocks_fe_warehouse_query_queue_pending` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。クエリキューのスケジューリングは Leader FE で実行されるため、Leader 以外の FE では `0` を報告します。
+
+## `warehouse_query_queue_remain_slots`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`
+- 説明: 共有データマルチ Warehouse モード専用。対象 Warehouse のクエリキューにおける残り利用可能スロット数（`starrocks_fe_warehouse_query_queue_remain_slots` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。Query Queue V2（`enable_query_queue_v2`）が無効、スロット容量が未初期化、または全スロットが使用中の場合は `0` を返します。
+
+## `warehouse_query_queue_running`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`
+- 説明: 共有データマルチ Warehouse モード専用。対象 Warehouse のクエリキューで割り当て済みスロットを保持して実行中のクエリ数（`starrocks_fe_warehouse_query_queue_running` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。クエリキューのスケジューリングは Leader FE で実行されるため、Leader 以外の FE では `0` を報告します。
+
 ## `writable_blocks_total (Deprecated)`

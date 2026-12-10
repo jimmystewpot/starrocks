@@ -38,6 +38,7 @@ under the License.
         <module>plugin/spark-dpp</module>
         <module>plugin/hive-udf</module>
         <module>fe-core</module>
+        <module>fe-ext-warehouse</module>
         <module>fe-server</module>
     </modules>
 
@@ -248,6 +249,11 @@ under the License.
             <dependency>
                 <groupId>com.starrocks</groupId>
                 <artifactId>fe-core</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.starrocks</groupId>
+                <artifactId>fe-ext-warehouse</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
