@@ -698,7 +698,8 @@ public class StatisticExecutor {
             // fresh clone of defaultSessionVariable, which would discard the enable_profile
             // override (and any prior overrides) applied next.
             if (resetWarehouse) {
-                statsConnectCtx.setCurrentWarehouse(Config.lake_background_warehouse);
+                statsConnectCtx.setCurrentWarehouse(
+                        GlobalStateMgr.getCurrentState().getWarehouseMgr().getBackgroundWarehouse().getName());
             }
             statsConnectCtx.getSessionVariable().setEnableProfile(Config.enable_statistics_collect_profile);
             GlobalStateMgr.getCurrentState().getAnalyzeMgr().registerConnection(analyzeStatus.getId(), statsConnectCtx);
