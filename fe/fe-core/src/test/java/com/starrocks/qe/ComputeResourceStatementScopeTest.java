@@ -35,6 +35,7 @@ import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.ValuesRelation;
+import com.starrocks.sql.ast.txn.BeginStmt;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TDescriptorTable;
@@ -66,6 +67,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -251,6 +253,12 @@ public class ComputeResourceStatementScopeTest {
         return stmt;
     }
 
+    private BeginStmt newBeginStmt() {
+        BeginStmt stmt = new BeginStmt(NodePosition.ZERO);
+        stmt.setOrigStmt(new OriginStatement("BEGIN", 0));
+        return stmt;
+    }
+
     private void mockSharedDataMode(boolean sharedData) {
         new MockUp<RunMode>() {
             @Mock
@@ -354,15 +362,21 @@ public class ComputeResourceStatementScopeTest {
             }
         }
 
-        // (d2) Uninitialized LazyComputeResource must never be reset or materialized.
+        // (d2) Manual uninitialized LazyComputeResource (set via setCurrentComputeResource, so
+        // computeResourceOwnerExecutor == null) must never be reset or materialized even when
+        // the context moves to a new executor.
         AtomicInteger supplierInvocations = new AtomicInteger(0);
         for (boolean isReadQuery : new boolean[] {false, true}) {
             ConnectContext ctx = createContext(whMgr);
+            ctx.setExecutor(new StmtExecutor(ctx, newBeginStmt()));
+            // Seed an acquired resource first to ensure setCurrentComputeResource clears owner executor.
+            ctx.getCurrentComputeResource();
             LazyComputeResource uninit = LazyComputeResource.of(TEST_WH_ID, () -> {
                 supplierInvocations.incrementAndGet();
                 return new StatementScopedResource(TEST_WH_ID, BURST_WG_ID, "cg_burst_1");
             });
             ctx.setCurrentComputeResource(uninit);
+            ctx.setExecutor(new StmtExecutor(ctx, newQueryStmt()));
             ctx.prepareComputeResourceForStatement(isReadQuery);
             assertSame(uninit, ctx.getCurrentComputeResourceNoAcquire());
             assertFalse(uninit.isInitialized());
@@ -403,66 +417,66 @@ public class ComputeResourceStatementScopeTest {
             assertEquals(CRAcquireContext.Intent.READ_QUERY, userAcquire.getIntent());
             assertSame(userCtx, userAcquire.getConnectContext());
 
-            // 2. Internal executor -> Intent.DEFAULT
+            // 2. Internal executor -> Intent.DEFAULT + null ConnectContext
             ConnectContext internalCtx = createContext(whMgr);
             StmtExecutor internalExec = StmtExecutor.newInternalExecutor(internalCtx, newQueryStmt());
             assertTrue(internalExec.isInternalStmt());
             internalCtx.setExecutor(internalExec);
             CRAcquireContext internalAcquire = materializeOnWorkerThread(workerPool, internalCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, internalAcquire.getIntent());
-            assertSame(internalCtx, internalAcquire.getConnectContext());
+            assertNull(internalAcquire.getConnectContext());
 
-            // 3. isStatisticsJob and isStatisticsContext -> Intent.DEFAULT
+            // 3. isStatisticsJob and isStatisticsContext -> Intent.DEFAULT + null ConnectContext
             ConnectContext statsJobCtx = createContext(whMgr);
             statsJobCtx.setStatisticsJob(true);
             statsJobCtx.setExecutor(new StmtExecutor(statsJobCtx, newQueryStmt()));
             CRAcquireContext statsJobAcquire = materializeOnWorkerThread(workerPool, statsJobCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, statsJobAcquire.getIntent());
-            assertSame(statsJobCtx, statsJobAcquire.getConnectContext());
+            assertNull(statsJobAcquire.getConnectContext());
 
             ConnectContext statsCtx = createContext(whMgr);
             statsCtx.setStatisticsContext(true);
             statsCtx.setExecutor(new StmtExecutor(statsCtx, newQueryStmt()));
             CRAcquireContext statsCtxAcquire = materializeOnWorkerThread(workerPool, statsCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, statsCtxAcquire.getIntent());
-            assertSame(statsCtx, statsCtxAcquire.getConnectContext());
+            assertNull(statsCtxAcquire.getConnectContext());
 
-            // 4. isStatisticsConnection -> Intent.DEFAULT
+            // 4. isStatisticsConnection -> Intent.DEFAULT + null ConnectContext
             ConnectContext statsConnCtx = createContext(whMgr);
             statsConnCtx.setStatisticsConnection(true);
             statsConnCtx.setExecutor(new StmtExecutor(statsConnCtx, newQueryStmt()));
             CRAcquireContext statsConnAcquire = materializeOnWorkerThread(workerPool, statsConnCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, statsConnAcquire.getIntent());
-            assertSame(statsConnCtx, statsConnAcquire.getConnectContext());
+            assertNull(statsConnAcquire.getConnectContext());
 
-            // 5. isMetadataContext -> Intent.DEFAULT
+            // 5. isMetadataContext -> Intent.DEFAULT + null ConnectContext
             ConnectContext metadataCtx = createContext(whMgr);
             metadataCtx.setMetadataContext(true);
             metadataCtx.setExecutor(new StmtExecutor(metadataCtx, newQueryStmt()));
             CRAcquireContext metadataAcquire = materializeOnWorkerThread(workerPool, metadataCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, metadataAcquire.getIntent());
-            assertSame(metadataCtx, metadataAcquire.getConnectContext());
+            assertNull(metadataAcquire.getConnectContext());
 
-            // 6. InsertStmt -> Intent.DEFAULT
+            // 6. InsertStmt -> Intent.DEFAULT + null ConnectContext
             ConnectContext insertCtx = createContext(whMgr);
             insertCtx.setExecutor(new StmtExecutor(insertCtx, newInsertStmt()));
             CRAcquireContext insertAcquire = materializeOnWorkerThread(workerPool, insertCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, insertAcquire.getIntent());
-            assertSame(insertCtx, insertAcquire.getConnectContext());
+            assertNull(insertAcquire.getConnectContext());
 
-            // 7. SetStmt -> Intent.DEFAULT
+            // 7. SetStmt -> Intent.DEFAULT + null ConnectContext
             ConnectContext setCtx = createContext(whMgr);
             setCtx.setExecutor(new StmtExecutor(setCtx, newSetStmt()));
             CRAcquireContext setAcquire = materializeOnWorkerThread(workerPool, setCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, setAcquire.getIntent());
-            assertSame(setCtx, setAcquire.getConnectContext());
+            assertNull(setAcquire.getConnectContext());
 
-            // 8. Null executor -> Intent.DEFAULT
+            // 8. Null executor -> Intent.DEFAULT + null ConnectContext
             ConnectContext noExecCtx = createContext(whMgr);
             noExecCtx.setExecutor(null);
             CRAcquireContext noExecAcquire = materializeOnWorkerThread(workerPool, noExecCtx, whMgr);
             assertEquals(CRAcquireContext.Intent.DEFAULT, noExecAcquire.getIntent());
-            assertSame(noExecCtx, noExecAcquire.getConnectContext());
+            assertNull(noExecAcquire.getConnectContext());
         } finally {
             workerPool.shutdownNow();
         }
@@ -791,5 +805,143 @@ public class ComputeResourceStatementScopeTest {
         assertTrue(statsCtx.isStatisticsConnection());
         assertEquals(2, whMgr.getAcquireContexts().size());
         assertEquals(CRAcquireContext.Intent.DEFAULT, whMgr.getAcquireContexts().get(1).getIntent());
+    }
+
+    @Test
+    public void testBeginUninitializedResourceIsSeveredBeforeSelectAndMaterializesAsDefault() {
+        mockSharedDataMode(true);
+        RecordingWarehouseManager whMgr = new RecordingWarehouseManager();
+        whMgr.setMultipleCNGroups(true);
+        mockWarehouseManager(whMgr);
+
+        ConnectContext ctx = createContext(whMgr);
+
+        // 1. BEGIN creates an uninitialized LazyComputeResource stored on TransactionState.
+        StmtExecutor beginExec = new StmtExecutor(ctx, newBeginStmt());
+        ctx.setExecutor(beginExec);
+        ComputeResource rawTxnResource = ctx.getCurrentComputeResource();
+        assertTrue(rawTxnResource instanceof LazyComputeResource);
+        LazyComputeResource txnResource = (LazyComputeResource) rawTxnResource;
+        assertFalse(txnResource.isInitialized());
+        assertEquals(0, whMgr.getAcquireCount());
+
+        // 2. Subsequent SELECT runs prepareComputeResourceForStatement(true) with a new executor:
+        //    it must sever the cross-statement alias WITHOUT materializing txnResource.
+        StmtExecutor selectExec = new StmtExecutor(ctx, newQueryStmt());
+        ctx.setExecutor(selectExec);
+        ctx.prepareComputeResourceForStatement(true);
+        assertNull(ctx.getCurrentComputeResourceNoAcquire(),
+                "prepareComputeResourceForStatement must sever uninitialized LazyComputeResource from prior executor");
+        assertFalse(txnResource.isInitialized(),
+                "Severing the alias must not materialize BEGIN's LazyComputeResource");
+        assertEquals(0, whMgr.getAcquireCount());
+
+        // 3. SELECT acquires a fresh LazyComputeResource that materializes with Intent.READ_QUERY + ctx.
+        ComputeResource rawSelectResource = ctx.getCurrentComputeResource();
+        assertTrue(rawSelectResource instanceof LazyComputeResource);
+        LazyComputeResource selectResource = (LazyComputeResource) rawSelectResource;
+        assertNotSame(txnResource, selectResource);
+        selectResource.get();
+        assertEquals(1, whMgr.getAcquireContexts().size());
+        CRAcquireContext selectAcquire = whMgr.getAcquireContexts().get(0);
+        assertEquals(CRAcquireContext.Intent.READ_QUERY, selectAcquire.getIntent());
+        assertSame(ctx, selectAcquire.getConnectContext());
+
+        // 4. Later materializing BEGIN's txnResource (even while ctx.executor is still selectExec!)
+        //    must pass Intent.DEFAULT and connectContext == null.
+        txnResource.get();
+        assertEquals(2, whMgr.getAcquireContexts().size());
+        CRAcquireContext txnAcquire = whMgr.getAcquireContexts().get(1);
+        assertEquals(CRAcquireContext.Intent.DEFAULT, txnAcquire.getIntent());
+        assertNull(txnAcquire.getConnectContext());
+    }
+
+    @Test
+    public void testExplicitTxnSelectUsesDefaultIntentAndNullConnectContext() throws Exception {
+        mockSharedDataMode(true);
+        RecordingWarehouseManager whMgr = new RecordingWarehouseManager();
+        whMgr.setMultipleCNGroups(true);
+        mockWarehouseManager(whMgr);
+
+        ExecutorService workerPool = Executors.newSingleThreadExecutor();
+        try {
+            // Case A: txnId already non-zero when SELECT creates its LazyComputeResource.
+            ConnectContext ctxInTxn = createContext(whMgr);
+            ctxInTxn.setTxnId(99L);
+            ctxInTxn.setExecutor(new StmtExecutor(ctxInTxn, newQueryStmt()));
+            CRAcquireContext acquireInTxn = materializeOnWorkerThread(workerPool, ctxInTxn, whMgr);
+            assertEquals(CRAcquireContext.Intent.DEFAULT, acquireInTxn.getIntent());
+            assertNull(acquireInTxn.getConnectContext());
+
+            // Case B: txnId set to non-zero before wrapper creation, then cleared before materialization.
+            // inExplicitTxn captured at wrapper-creation time must still force Intent.DEFAULT + null ctx.
+            ConnectContext ctxClearedTxn = createContext(whMgr);
+            ctxClearedTxn.setTxnId(99L);
+            ctxClearedTxn.setExecutor(new StmtExecutor(ctxClearedTxn, newQueryStmt()));
+            LazyComputeResource lazyCapturedTxn = (LazyComputeResource) ctxClearedTxn.getCurrentComputeResource();
+            assertFalse(lazyCapturedTxn.isInitialized());
+            ctxClearedTxn.setTxnId(0L);
+            int beforeB = whMgr.getAcquireContexts().size();
+            lazyCapturedTxn.get();
+            assertEquals(beforeB + 1, whMgr.getAcquireContexts().size());
+            CRAcquireContext acquireCapturedTxn = whMgr.getAcquireContexts().get(beforeB);
+            assertEquals(CRAcquireContext.Intent.DEFAULT, acquireCapturedTxn.getIntent());
+            assertNull(acquireCapturedTxn.getConnectContext());
+
+            // Case C: txnId becomes non-zero after wrapper creation but before materialization.
+            ConnectContext ctxEnteredTxnLater = createContext(whMgr);
+            ctxEnteredTxnLater.setExecutor(new StmtExecutor(ctxEnteredTxnLater, newQueryStmt()));
+            LazyComputeResource lazyBeforeTxn = (LazyComputeResource) ctxEnteredTxnLater.getCurrentComputeResource();
+            assertFalse(lazyBeforeTxn.isInitialized());
+            ctxEnteredTxnLater.setTxnId(100L);
+            int beforeC = whMgr.getAcquireContexts().size();
+            lazyBeforeTxn.get();
+            assertEquals(beforeC + 1, whMgr.getAcquireContexts().size());
+            CRAcquireContext acquireEnteredTxnLater = whMgr.getAcquireContexts().get(beforeC);
+            assertEquals(CRAcquireContext.Intent.DEFAULT, acquireEnteredTxnLater.getIntent());
+            assertNull(acquireEnteredTxnLater.getConnectContext());
+        } finally {
+            workerPool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testBackgroundMaterializationAfterExecutorChangesUsesDefaultIntentAndNullConnectContext()
+            throws Exception {
+        mockSharedDataMode(true);
+        RecordingWarehouseManager whMgr = new RecordingWarehouseManager();
+        whMgr.setMultipleCNGroups(true);
+        mockWarehouseManager(whMgr);
+
+        ExecutorService workerPool = Executors.newSingleThreadExecutor();
+        try {
+            ConnectContext ctx = createContext(whMgr);
+            StmtExecutor firstSelectExec = new StmtExecutor(ctx, newQueryStmt());
+            ctx.setExecutor(firstSelectExec);
+            LazyComputeResource firstSelectResource = (LazyComputeResource) ctx.getCurrentComputeResource();
+            assertFalse(firstSelectResource.isInitialized());
+
+            // Connection moves on to another user SELECT statement.
+            StmtExecutor secondSelectExec = new StmtExecutor(ctx, newQueryStmt());
+            ctx.setExecutor(secondSelectExec);
+            ctx.prepareComputeResourceForStatement(true);
+            assertNull(ctx.getCurrentComputeResourceNoAcquire());
+            assertFalse(firstSelectResource.isInitialized());
+
+            // A background thread materializes the stale LazyComputeResource from the earlier SELECT
+            // while ctx.executor points to the newer user QueryStatement.
+            Future<?> future = workerPool.submit(() -> {
+                ConnectContext.remove();
+                firstSelectResource.get();
+            });
+            future.get();
+
+            assertEquals(1, whMgr.getAcquireContexts().size());
+            CRAcquireContext bgAcquire = whMgr.getAcquireContexts().get(0);
+            assertEquals(CRAcquireContext.Intent.DEFAULT, bgAcquire.getIntent());
+            assertNull(bgAcquire.getConnectContext());
+        } finally {
+            workerPool.shutdownNow();
+        }
     }
 }
