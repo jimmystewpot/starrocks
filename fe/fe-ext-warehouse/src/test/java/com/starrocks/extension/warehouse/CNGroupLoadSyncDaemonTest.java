@@ -453,4 +453,58 @@ public class CNGroupLoadSyncDaemonTest {
             assertThat(load.getRunning_queries()).isEqualTo(4);
         }
     }
+
+    @Test
+    public void testSlowLeaderRpcTimestampsSnapshotAtFetchStart() {
+        Mockito.when(mockGsm.isLeader()).thenReturn(false);
+        ManagedWarehouse multi = createMultiCNGroupWarehouse(WH_BI_ID, "wh_bi", WG_BASE_ID, WG_BURST_ID);
+        Mockito.when(mockWarehouseMgr.getAllWarehouses()).thenReturn(Collections.singletonList(multi));
+
+        AtomicLong clock = new AtomicLong(700_000L);
+        CNGroupLoadSyncDaemon daemon = new CNGroupLoadSyncDaemon(req -> {
+            // Simulate a 3-second RPC latency while the Leader prepares/sends the response.
+            clock.addAndGet(3_000L);
+            return okResponse(new TWarehouseInfo()
+                    .setId(WH_BI_ID)
+                    .setWarehouse("wh_bi")
+                    .setCngroup_loads(Collections.singletonList(
+                            buildLoadInfo(10L, WG_BASE_ID, 6, 1, 10, 0.60, 500, false, 2, 8, 16))));
+        }, clock::get);
+
+        daemon.runAfterCatalogReady();
+
+        assertThat(daemon.getLatestSnapshot().getFetchedAtMs()).isEqualTo(700_000L);
+        assertThat(daemon.getSyncAgeMs()).isEqualTo(3_000L);
+    }
+
+    @Test
+    public void testLeaderStepDownToFollowerResetsUnfetchedAgeAndClearsStaleSnapshot() {
+        ManagedWarehouse multi = createMultiCNGroupWarehouse(WH_BI_ID, "wh_bi", WG_BASE_ID, WG_BURST_ID);
+        Mockito.when(mockWarehouseMgr.getAllWarehouses()).thenReturn(Collections.singletonList(multi));
+
+        AtomicLong clock = new AtomicLong(800_000L);
+        CNGroupLoadSyncDaemon daemon = new CNGroupLoadSyncDaemon(req -> okResponse(new TWarehouseInfo()
+                .setId(WH_BI_ID)
+                .setWarehouse("wh_bi")
+                .setCngroup_loads(Collections.singletonList(
+                        buildLoadInfo(10L, WG_BASE_ID, 3, 0, 10, 0.30, 200, false, 2, 4, 16)))), clock::get);
+
+        // Start as Follower and fetch a snapshot at t = 800_000.
+        Mockito.when(mockGsm.isLeader()).thenReturn(false);
+        daemon.runAfterCatalogReady();
+        assertThat(daemon.getLatestSnapshot().getFetchedAtMs()).isEqualTo(800_000L);
+
+        // Promote to Leader and run as Leader for 60s.
+        Mockito.when(mockGsm.isLeader()).thenReturn(true);
+        clock.set(860_000L);
+        daemon.runAfterCatalogReady();
+        assertThat(daemon.getLatestSnapshot().getFetchedAtMs()).isEqualTo(0L);
+        assertThat(daemon.getSyncAgeMs()).isEqualTo(0L);
+
+        // Step down to Follower: sync age should start cleanly at 0ms rather than 60_000ms.
+        Mockito.when(mockGsm.isLeader()).thenReturn(false);
+        assertThat(daemon.getSyncAgeMs()).isEqualTo(0L);
+        clock.set(860_200L);
+        assertThat(daemon.getSyncAgeMs()).isEqualTo(200L);
+    }
 }
