@@ -865,6 +865,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。执行 `DISABLE CNGROUP` 后，FE 允许对可用的非主计算节点（CN）执行 `DROP COMPUTE NODE` 之前的最短静默期（秒），该检查在无排队或运行中槽位以及 CN 上报的运行中查询数为 0 的条件之上额外生效。用于保护缩容期间从查询规划到槽位分配窗口的安全性。取值 `<= 0` 时禁用静默等待。
 - 引入版本: -
 
+:::note
+**多 CNGroup 运维说明**
+
+- **自动启用 `SELECT` 准入控制**：当一个 Warehouse 拥有多个 CNGroup 时，路由至该 Warehouse 的 `SELECT` 查询会自动启用查询队列准入控制（并在首次执行 `ADD CNGROUP` 时打印 `WARN` 日志）。单个会话仍可通过 `SET enable_query_queue = false` 显式关闭。
+- **Query Queue V1 与 V2 作用域**：按 CNGroup 和按 Warehouse 配置的并发、内存与 CPU 限制仅在 Query Queue V2（`enable_query_queue_v2 = true`）下生效；在 Query Queue V1（`enable_query_queue_v2 = false`）下仅全局限制生效。
+- **CNGroup 硬件同构要求**：同一 Warehouse 下的所有 CNGroup 必须使用相同规格（CPU 核数一致）的计算节点实例。`SHOW PROC '/warehouses/<wh>'` 会在 `CoreMismatch` 列中标记核数不一致的情况。
+- **滚动升级前提条件**：在首次执行 `ADD CNGROUP` 之前，必须先为集群中的所有 FE 节点（Leader、Follower 与 Observer）升级部署包含多 CNGroup 支持的 `starrocks-warehouse-ext` 扩展 JAR。
+:::
+
 ## 数据湖
 
 ### `files_enable_insert_push_down_column_type`

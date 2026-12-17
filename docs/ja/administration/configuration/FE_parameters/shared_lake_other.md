@@ -865,6 +865,15 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。`DISABLE CNGROUP` の実行後、利用可能な非プライマリ CN に対して FE が `DROP COMPUTE NODE` を許可するまでの最小クワイエット期間（秒）。保留中および実行中のスロットが 0 であること、ならびに CN から報告された実行中クエリ数が最新で 0 であることに加えて適用されます。スケールイン時のプランニングからスロット確保までの時間窓を保護します。`0` 以下の値を設定するとクワイエット待機が無効になります。
 - 導入時期：-
 
+:::note
+**マルチ CNGroup 運用上の注意**
+
+- **`SELECT` アドミッション制御の自動有効化**: Warehouse が複数の CNGroup を持つ場合、その Warehouse にルーティングされる `SELECT` クエリに対してクエリキューのアドミッション制御が自動的に有効になります（初回の `ADD CNGROUP` 実行時に `WARN` ログが出力されます）。セッション単位で `SET enable_query_queue = false` を設定してオプトアウトすることも可能です。
+- **Query Queue V1 と V2 の適用範囲**: CNGroup ごとおよび Warehouse ごとの同時実行数・メモリ・CPU 上限は Query Queue V2（`enable_query_queue_v2 = true`）でのみ適用されます。Query Queue V1（`enable_query_queue_v2 = false`）ではグローバル上限のみが適用されます。
+- **CNGroup ハードウェアの均質性要件**: 1 つの Warehouse 内のすべての CNGroup は、同一のインスタンス形状（CPU コア数）のコンピュートノードを使用する必要があります。コア数の不一致は `SHOW PROC '/warehouses/<wh>'` の `CoreMismatch` 列でフラグが立てられます。
+- **ローリングアップグレードの前提条件**: 初回の `ADD CNGROUP` を実行する前に、すべての FE ノード（Leader、Follower、Observer）をマルチ CNGroup 対応の `starrocks-warehouse-ext` 拡張 JAR へアップグレードしてください。
+:::
+
 ## データレイク
 
 ### `files_enable_insert_push_down_column_type`

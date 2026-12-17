@@ -864,6 +864,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Minimum quiet period in seconds after `DISABLE CNGROUP` before FE allows `DROP COMPUTE NODE` on an available non-primary CN (in addition to zero pending and running slots and fresh CN-reported zero running queries). Guards the planning-to-slot window during scale-in. Values `<= 0` disable the quiet wait.
 - Introduced in: -
 
+:::note
+**Multi-CNGroup Operational Notes**
+
+- **Auto-enabled `SELECT` admission control**: Once a warehouse has more than one CNGroup, `SELECT` query queue admission control is enabled automatically for queries routed to that warehouse (and a `WARN` log is emitted on the first `ADD CNGROUP`). Individual sessions can still opt out via `SET enable_query_queue = false`.
+- **Query Queue V1 vs. V2 scope**: Per-CNGroup and per-warehouse concurrency, memory, and CPU limits apply under Query Queue V2 (`enable_query_queue_v2 = true`) only. Under Query Queue V1 (`enable_query_queue_v2 = false`), only global limits apply.
+- **Homogeneous CNGroup hardware**: All CNGroups within a single warehouse must use compute nodes with the same instance shape (CPU core count). `SHOW PROC '/warehouses/<wh>'` flags mismatches in the `CoreMismatch` column.
+- **Rolling-upgrade prerequisite**: Upgrade all FE nodes (Leader, Followers, and Observers) with the Multi-CNGroup `starrocks-warehouse-ext` extension JAR before issuing the first `ADD CNGROUP`.
+:::
+
 ## Data Lake
 
 ### `files_enable_insert_push_down_column_type`

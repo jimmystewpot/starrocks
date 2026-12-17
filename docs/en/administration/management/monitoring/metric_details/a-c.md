@@ -447,6 +447,69 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Milliseconds
 - Description: Epoch time (in milliseconds) of the last finished automated cluster snapshot, or 0 if none has finished.
 
+## `cngroup_alive_nodes`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Number of registered and alive compute nodes currently serving the CNGroup (exported under `starrocks_fe_cngroup_alive_nodes`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`.
+
+## `cngroup_load_sync_age_ms`
+
+- Unit: Milliseconds
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Age in milliseconds of the CNGroup load snapshot synced from the Leader FE (exported under `starrocks_fe_cngroup_load_sync_age_ms`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Always `0` on the Leader FE; rises on Follower and Observer FEs if load sync stalls.
+
+## `cngroup_max_cpu_used_permille`
+
+- Unit: -
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Highest CN-reported CPU utilization in permille (`0`–`1000`) among alive compute nodes with fresh reports in the CNGroup (exported under `starrocks_fe_cngroup_max_cpu_used_permille`), or `0` if no alive node has a fresh report. Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`.
+
+## `cngroup_max_mem_used_pct`
+
+- Unit: -
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Highest CN-reported process memory utilization ratio (`0.0`–`1.0`) among alive compute nodes with fresh reports in the CNGroup (exported under `starrocks_fe_cngroup_max_mem_used_pct`), or `0.0` if no alive node has a fresh report. Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`.
+
+## `cngroup_query_queue_max_slots`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Maximum physical slots available to the CNGroup's query queue (exported under `starrocks_fe_cngroup_query_queue_max_slots`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Returns `0` when Query Queue V2 (`enable_query_queue_v2`) is disabled, the CNGroup is disabled, or the CNGroup is scaled to zero nodes.
+
+## `cngroup_query_queue_oldest_pending_wait_sec`
+
+- Unit: Seconds
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Wait time in seconds of the oldest pending query in the CNGroup's query queue (exported under `starrocks_fe_cngroup_query_queue_oldest_pending_wait_sec`), or `0.0` when no query is waiting. Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Non-Leader FEs report `0.0` because query queue admission runs on the Leader FE.
+
+## `cngroup_query_queue_pending`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Current number of pending queries waiting in the CNGroup's query queue (exported under `starrocks_fe_cngroup_query_queue_pending`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Non-Leader FEs report `0` because query queue admission runs on the Leader FE.
+
+## `cngroup_query_queue_remain_slots`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Remaining available physical slots in the CNGroup's query queue (exported under `starrocks_fe_cngroup_query_queue_remain_slots`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Returns `0` when Query Queue V2 (`enable_query_queue_v2`) is disabled, the CNGroup is disabled, the CNGroup is scaled to zero nodes, or all slots are allocated.
+
+## `cngroup_query_queue_running`
+
+- Unit: Count
+- Type: Instantaneous
+- Labels: `warehouse_id`, `warehouse_name`, `cngroup_id`, `cngroup_name`, `worker_group_id`
+- Description: Shared-data multi-warehouse only. Current number of running queries holding allocated slots in the CNGroup's query queue (exported under `starrocks_fe_cngroup_query_queue_running`). Reported only when both `enable_multi_warehouse` and `enable_collect_warehouse_metrics` are `true`. Non-Leader FEs report `0` because query queue admission runs on the Leader FE.
+
 ## `column_metadata_mem_bytes`
 
 - Unit: Bytes
