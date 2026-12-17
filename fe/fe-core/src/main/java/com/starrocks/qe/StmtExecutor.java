@@ -479,8 +479,12 @@ public class StmtExecutor {
                     AstToSQLBuilder.toSQLOrDefault(parsedStmt, originStmt.originStmt);
             summaryProfile.addInfoString(ProfileManager.SQL_STATEMENT, SqlCredentialRedactor.redact(sql));
         }
-        summaryProfile.addInfoString(ProfileManager.WAREHOUSE_CNGROUP, GlobalStateMgr.getCurrentState().getWarehouseMgr()
-                .getWarehouseComputeResourceName(context.getCurrentComputeResource()));
+        WarehouseManager warehouseMgr = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        ComputeResource resource = context.getCurrentComputeResourceNoAcquire();
+        summaryProfile.addInfoString(ProfileManager.WAREHOUSE_CNGROUP,
+                resource != null && warehouseMgr != null
+                        ? warehouseMgr.getWarehouseComputeResourceName(resource)
+                        : context.getCurrentWarehouseName());
 
         // Add some import variables in profile
         SessionVariable variables = context.getSessionVariable();
@@ -647,6 +651,10 @@ public class StmtExecutor {
 
     public StatementBase getParsedStmt() {
         return parsedStmt;
+    }
+
+    public boolean isInternalStmt() {
+        return isInternalStmt;
     }
 
     public String getPreparedStmtId() {
@@ -1009,6 +1017,9 @@ public class StmtExecutor {
         if (!preservesDiagnosticsArea) {
             context.clearWarnings();
         }
+
+        context.setStatisticsJob(false);
+        context.prepareComputeResourceForStatement(!isInternalStmt && parsedStmt instanceof QueryStatement);
 
         SessionVariable sessionVariableBackup = context.getSessionVariable();
         ComputeResource computeResourceBackup = context.getCurrentComputeResourceNoAcquire();
@@ -1422,6 +1433,7 @@ public class StmtExecutor {
             context.getState().setError(LogUtil.getUnwoundExceptionMessage(e));
             context.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
         } finally {
+            releaseInFlightComputeResource(context);
             GlobalStateMgr.getCurrentState().getMetadataMgr().removeQueryMetadata();
             if (context.getState().isError()) {
                 // Surface the failing statement's error as a session diagnostic so SHOW ERRORS /
@@ -1488,6 +1500,16 @@ public class StmtExecutor {
             if (cteExecutor != null) {
                 cteExecutor.finalizeRecursiveCTE();
             }
+        }
+    }
+
+    private static void releaseInFlightComputeResource(ConnectContext ctx) {
+        if (ctx == null) {
+            return;
+        }
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        if (globalStateMgr != null && globalStateMgr.getWarehouseMgr() != null) {
+            globalStateMgr.getWarehouseMgr().releaseInFlightComputeResource(ctx);
         }
     }
 
@@ -4423,6 +4445,7 @@ public class StmtExecutor {
                 coord.getExecStatus().setInternalErrorStatus(e.getMessage());
             }
         } finally {
+            releaseInFlightComputeResource(context);
             QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
             recordExecStatsIntoContext();
             if (coord != null) {
@@ -4513,6 +4536,7 @@ public class StmtExecutor {
                 coord.getExecStatus().setInternalErrorStatus(e.getMessage());
             }
         } finally {
+            releaseInFlightComputeResource(context);
             try {
                 if (coord != null) {
                     coord.onReleaseSlots();

@@ -23,6 +23,7 @@ import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -169,13 +170,20 @@ public final class MemoryAdmissionGate {
      * where admission happens; on a follower no node has a fresh report, so the gate never blocks there.
      */
     public static Status evaluate(long warehouseId, BaseSlotManager slotManager) {
-        double limit = slotManager.getQueryQueueMemUsedPctLimit(warehouseId);
+        return evaluate(warehouseId, LogicalSlot.ABSENT_WORKER_GROUP_ID, slotManager);
+    }
+
+    /**
+     * Evaluate the gate of a (warehouse, workerGroup) scope from the latest reports this FE holds.
+     */
+    public static Status evaluate(long warehouseId, long workerGroupId, BaseSlotManager slotManager) {
+        double limit = slotManager.getQueryQueueMemUsedPctLimit(warehouseId, workerGroupId);
         // The negated check also treats NaN as unset.
         if (!(limit > 0)) {
             return Status.disabled();
         }
         warnIfUnbounded(warehouseId, limit);
-        return evaluate(limit, getWarehouseNodes(warehouseId));
+        return evaluate(limit, getNodes(warehouseId, workerGroupId));
     }
 
     /**
@@ -183,8 +191,16 @@ public final class MemoryAdmissionGate {
      * warehouse with a fresh report, whether or not a limit is set; 0 when there is none.
      */
     public static double getMaxNodeMemUsedPct(long warehouseId) {
+        return getMaxNodeMemUsedPct(warehouseId, LogicalSlot.ABSENT_WORKER_GROUP_ID);
+    }
+
+    /**
+     * The highest process memory usage among the alive nodes of the given (warehouse, workerGroup) scope with a
+     * fresh report, whether or not a limit is set; 0 when there is none.
+     */
+    public static double getMaxNodeMemUsedPct(long warehouseId, long workerGroupId) {
         // A limit no usage reaches, so that only the usage is computed.
-        return evaluate(Double.MAX_VALUE, getWarehouseNodes(warehouseId)).getMaxMemUsedPct();
+        return evaluate(Double.MAX_VALUE, getNodes(warehouseId, workerGroupId)).getMaxMemUsedPct();
     }
 
     /**
@@ -238,6 +254,33 @@ public final class MemoryAdmissionGate {
         State state = hottestNodeId >= 0 && maxMemUsedPct >= limit ? State.BLOCK : State.ALLOW;
         return new Status(limit, maxMemUsedPct, hottestNodeId, hottestMemUsedBytes, hottestMemLimitBytes, numNodes,
                 numStaleNodes, state);
+    }
+
+    @VisibleForTesting
+    static List<ComputeNode> getNodes(long warehouseId, long workerGroupId) {
+        if (workerGroupId < 0 || RunMode.isSharedNothingMode()) {
+            return getWarehouseNodes(warehouseId);
+        }
+        SystemInfoService systemInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        try {
+            WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+            ComputeResource computeResource =
+                    warehouseManager.getComputeResourceProvider().ofComputeResource(warehouseId, workerGroupId);
+            List<Long> nodeIds = warehouseManager.getAllComputeNodeIds(computeResource);
+            if (nodeIds == null) {
+                return List.of();
+            }
+            return nodeIds.stream()
+                    .map(systemInfo::getBackendOrComputeNode)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            if (!(e instanceof ErrorReportException report && report.getErrorCode() == ErrorCode.ERR_WAREHOUSE_SUSPENDED)) {
+                LOG.warn("[Slot] failed to resolve the nodes of warehouse {} workerGroup {} for the memory gate",
+                        warehouseId, workerGroupId, e);
+            }
+            return List.of();
+        }
     }
 
     /**

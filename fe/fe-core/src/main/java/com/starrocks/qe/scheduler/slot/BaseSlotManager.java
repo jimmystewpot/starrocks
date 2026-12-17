@@ -29,6 +29,7 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.Frontend;
+import com.starrocks.thrift.TCNGroupLoadInfo;
 import com.starrocks.thrift.TFinishSlotRequirementRequest;
 import com.starrocks.thrift.TFinishSlotRequirementResponse;
 import com.starrocks.thrift.TNetworkAddress;
@@ -109,9 +110,12 @@ public abstract class BaseSlotManager {
 
     protected final ResourceUsageMonitor resourceUsageMonitor;
 
-    // Warehouses whose queue head is held by the memory gate. Added by admission on the request worker, drained by
-    // resource usage reports on the report threads.
-    private final Set<Long> warehousesHeldByMemoryGate = ConcurrentHashMap.newKeySet();
+    protected record MemoryGateKey(long warehouseId, long workerGroupId) {
+    }
+
+    // (warehouseId, workerGroupId) scopes whose queue head is held by the memory gate. Added by admission on the
+    // request worker, drained by resource usage reports on the report threads.
+    private final Set<MemoryGateKey> heldByMemoryGate = ConcurrentHashMap.newKeySet();
 
     /**
      * The lifecycle of a slot is managed by the slot tracker.
@@ -141,7 +145,14 @@ public abstract class BaseSlotManager {
      * of that warehouse; {@link #onResourceUsageUpdated} drains it.
      */
     public void onQueryHeldByMemoryGate(long warehouseId) {
-        warehousesHeldByMemoryGate.add(warehouseId);
+        onQueryHeldByMemoryGate(warehouseId, LogicalSlot.ABSENT_WORKER_GROUP_ID);
+    }
+
+    /**
+     * Record that the memory gate of a (warehouse, workerGroup) scope held the query at the head of its queue.
+     */
+    public void onQueryHeldByMemoryGate(long warehouseId, long workerGroupId) {
+        heldByMemoryGate.add(new MemoryGateKey(warehouseId, workerGroupId));
     }
 
     /**
@@ -149,31 +160,46 @@ public abstract class BaseSlotManager {
      * the gate stays closed, or once the warehouse is dropped, so that reports stop re-evaluating its gate.
      */
     public void clearHeldByMemoryGate(long warehouseId) {
-        warehousesHeldByMemoryGate.remove(warehouseId);
+        clearHeldByMemoryGate(warehouseId, LogicalSlot.ABSENT_WORKER_GROUP_ID);
     }
 
     /**
-     * Called after every resource usage report and every backend death. A warehouse held by its memory gate gets
-     * no slot release to wake its admission up when its memory usage drops, so wake the request worker here once
-     * the gate lets queries through again.
+     * Forget a (warehouse, workerGroup) scope once no query waits in its queue or once the worker group is dropped.
+     */
+    public void clearHeldByMemoryGate(long warehouseId, long workerGroupId) {
+        heldByMemoryGate.remove(new MemoryGateKey(warehouseId, workerGroupId));
+    }
+
+    /**
+     * Forget all held memory-gate scopes belonging to a warehouse, e.g. when the warehouse is suspended or dropped.
+     */
+    public void clearHeldByMemoryGateForWarehouse(long warehouseId) {
+        heldByMemoryGate.removeIf(k -> k.warehouseId() == warehouseId);
+    }
+
+    /**
+     * Called after every resource usage report and every backend death. A warehouse or worker group held by its memory
+     * gate gets no slot release to wake its admission up when its memory usage drops, so wake the request worker here
+     * once the gate lets queries through again.
      */
     @VisibleForTesting
     void onResourceUsageUpdated() {
-        if (warehousesHeldByMemoryGate.isEmpty()) {
+        if (heldByMemoryGate.isEmpty()) {
             return;
         }
         boolean released = false;
-        for (Long warehouseId : warehousesHeldByMemoryGate) {
+        for (MemoryGateKey key : heldByMemoryGate) {
             boolean blocked;
             try {
-                blocked = MemoryAdmissionGate.evaluate(warehouseId, this).isBlocked();
+                blocked = MemoryAdmissionGate.evaluate(key.warehouseId(), key.workerGroupId(), this).isBlocked();
             } catch (Exception e) {
-                // e.g. the warehouse was dropped; waking admission up costs nothing and lets it clean up.
-                LOG.warn("[Slot] failed to evaluate the memory gate of warehouse {}", warehouseId, e);
+                // e.g. the warehouse or worker group was dropped; waking admission up costs nothing and lets it clean up.
+                LOG.warn("[Slot] failed to evaluate the memory gate of warehouse {} workerGroup {}",
+                        key.warehouseId(), key.workerGroupId(), e);
                 blocked = false;
             }
             if (!blocked) {
-                warehousesHeldByMemoryGate.remove(warehouseId);
+                heldByMemoryGate.remove(key);
                 released = true;
             }
         }
@@ -262,6 +288,24 @@ public abstract class BaseSlotManager {
         return GlobalVariable.getQueryQueueConcurrencyLimit();
     }
 
+    public int getQueryQueueConcurrencyLimit(long warehouseId, long workerGroupId) {
+        return getQueryQueueConcurrencyLimit(warehouseId);
+    }
+
+    /**
+     * Check whether admitting another query in the current batch stays below the concurrency limit for the
+     * given (warehouseId, workerGroupId) scope. Subclasses may override this to enforce dual per-CNGroup and
+     * warehouse-wide caps atomically before a slot is polled from the requiring queue.
+     */
+    public boolean isQueryConcurrencyLimitAvailable(long warehouseId, long workerGroupId,
+                                                    BaseSlotTracker slotTracker, int numSelectedQueriesInBatch) {
+        int queryQueueConcurrencyLimit = getQueryQueueConcurrencyLimit(warehouseId, workerGroupId);
+        if (queryQueueConcurrencyLimit <= 0) {
+            return true;
+        }
+        return slotTracker.getCurrentCurrency() + numSelectedQueriesInBatch < queryQueueConcurrencyLimit;
+    }
+
     /**
      * Whether the slot manager supports query queue v2.
      */
@@ -276,6 +320,17 @@ public abstract class BaseSlotManager {
      */
     public double getQueryQueueMemUsedPctLimit(long warehouseId) {
         return GlobalVariable.getQueryQueueMemUsedPctLimit();
+    }
+
+    public double getQueryQueueMemUsedPctLimit(long warehouseId, long workerGroupId) {
+        return getQueryQueueMemUsedPctLimit(warehouseId);
+    }
+
+    /**
+     * Return per-CNGroup load snapshots for a warehouse, used by Leader-to-Observer load sync.
+     */
+    public List<TCNGroupLoadInfo> getCNGroupLoadInfos(long warehouseId) {
+        return Collections.emptyList();
     }
 
     /**

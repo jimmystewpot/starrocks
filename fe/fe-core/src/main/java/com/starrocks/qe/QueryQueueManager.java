@@ -30,6 +30,7 @@ import com.starrocks.qe.scheduler.slot.SlotEstimator;
 import com.starrocks.qe.scheduler.slot.SlotEstimatorFactory;
 import com.starrocks.qe.scheduler.slot.SlotProvider;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.Frontend;
 import com.starrocks.thrift.TWorkGroup;
 import org.apache.logging.log4j.LogManager;
@@ -62,6 +63,7 @@ public class QueryQueueManager {
         if (context.isMetadataContext()) {
             SimpleExecutor.checkInternalQueryState(context);
             if (borrowParentSlot(context, coord)) {
+                releaseInFlightComputeResource(context);
                 return;
             }
         }
@@ -82,6 +84,7 @@ public class QueryQueueManager {
             // through requireSlot->PipelineDriverAllocator.
             if (slotProvider instanceof LocalSlotProvider) {
                 slotProvider.requireSlot(slotRequirement);
+                releaseInFlightComputeResource(context);
                 return;
             }
 
@@ -117,10 +120,12 @@ public class QueryQueueManager {
                 // Wait for slot allocated.
                 try {
                     if (!awaitSlot(context, coord, slotFuture, deadlineEpochMs)) {
+                        releaseInFlightComputeResource(context);
                         return;
                     }
                     allocatedSlot = slotRequirement;
                     coord.markSlotAdmitted();
+                    releaseInFlightComputeResource(context);
                 } catch (ExecutionException e) {
                     LOG.warn("[Slot] failed to allocate resource to query [slot={}]", slotRequirement, e);
                     if (e.getCause() instanceof RecoverableException) {
@@ -224,9 +229,22 @@ public class QueryQueueManager {
         int numSlots = estimateNumSlots(context, coord);
         long warehouseId = context.getCurrentWarehouseId();
 
-        return new LogicalSlot(coord.getQueryId(), frontend.getNodeName(), warehouseId,
+        LogicalSlot slot = new LogicalSlot(coord.getQueryId(), frontend.getNodeName(), warehouseId,
                 groupId, numSlots, expiredPendingTimeMs, expiredAllocatedTimeMs,
                 frontend.getStartTime(), numFragments, pipelineDop, context.getSessionVariable().getExecMode());
+        long workerGroupId = QueryQueueOptions.resolveSlotWorkerGroupId(
+                warehouseId, coord.getJobSpec().getComputeResource());
+        if (workerGroupId != LogicalSlot.ABSENT_WORKER_GROUP_ID) {
+            slot.setWorkerGroupId(workerGroupId);
+        }
+        return slot;
+    }
+
+    private static void releaseInFlightComputeResource(ConnectContext context) {
+        WarehouseManager warehouseMgr = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        if (warehouseMgr != null) {
+            warehouseMgr.releaseInFlightComputeResource(context);
+        }
     }
 
     private int estimateNumSlots(ConnectContext context, DefaultCoordinator coord) {

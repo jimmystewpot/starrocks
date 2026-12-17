@@ -4333,6 +4333,18 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "TTL in milliseconds for cached worker-group compute node IDs; <= 0 disables.")
     public static long warehouse_compute_node_cache_ttl_ms = 1000L;
 
+    @ConfField(mutable = true, comment = "Interval in milliseconds for observer/follower FEs to poll leader CNGroup loads.")
+    public static long warehouse_cngroup_load_sync_interval_ms = 500L;
+
+    @ConfField(mutable = true, comment = "Staleness threshold in milliseconds for cached leader CNGroup load snapshots.")
+    public static long warehouse_cngroup_load_stale_ms = 5000L;
+
+    @ConfField(mutable = true, comment = "Maximum number of CNGroups allowed per warehouse.")
+    public static int warehouse_max_cngroups_per_warehouse = 16;
+
+    @ConfField(mutable = true, comment = "Quiet period in seconds after DISABLE CNGROUP before dropping alive burst CNs.")
+    public static long warehouse_cngroup_drain_quiet_sec = 60L;
+
     // e.g. "tableId1;partitionId2"
     // both table id and partition id are supported
     @ConfField(mutable = true, comment = "disable table or partition compaction, format:'id1;id2'",

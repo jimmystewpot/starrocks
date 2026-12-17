@@ -3440,7 +3440,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TGetWarehousesResponse getWarehouses(TGetWarehousesRequest request) throws TException {
-        Map<Long, WarehouseInfo> warehouseToInfo = WarehouseInfosBuilder.makeBuilderFromMetricAndMgrs().build();
+        Map<Long, WarehouseInfo> warehouseToInfo;
+        if (request != null && request.isSetCngroup_loads_only() && request.isCngroup_loads_only()) {
+            warehouseToInfo = WarehouseInfosBuilder.makeBuilderForCNGroupLoadsOnly().build();
+        } else {
+            warehouseToInfo = WarehouseInfosBuilder.makeBuilderFromMetricAndMgrs().build();
+        }
         List<TWarehouseInfo> warehouseInfos = warehouseToInfo.values().stream()
                 .map(WarehouseInfo::toThrift)
                 .collect(Collectors.toList());

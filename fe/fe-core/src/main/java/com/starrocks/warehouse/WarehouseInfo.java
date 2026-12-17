@@ -15,8 +15,10 @@
 package com.starrocks.warehouse;
 
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.thrift.TCNGroupLoadInfo;
 import com.starrocks.thrift.TWarehouseInfo;
 
+import java.util.List;
 import java.util.Objects;
 
 public class WarehouseInfo {
@@ -39,6 +41,8 @@ public class WarehouseInfo {
     private long numUnfinishedRestoreJobs = 0L;
     @SerializedName(value = "last_finished_job_timestamp_ms")
     private long lastFinishedJobTimestampMs = 0L;
+
+    private List<TCNGroupLoadInfo> cngroupLoads;
 
     public WarehouseInfo() {
     }
@@ -115,8 +119,16 @@ public class WarehouseInfo {
         return lastFinishedJobTimestampMs;
     }
 
+    public List<TCNGroupLoadInfo> getCNGroupLoads() {
+        return cngroupLoads;
+    }
+
+    public void setCNGroupLoads(List<TCNGroupLoadInfo> cngroupLoads) {
+        this.cngroupLoads = cngroupLoads;
+    }
+
     public TWarehouseInfo toThrift() {
-        return new TWarehouseInfo()
+        TWarehouseInfo info = new TWarehouseInfo()
                 .setWarehouse(warehouse)
                 .setId(id)
                 .setNum_unfinished_query_jobs(numUnfinishedQueryJobs)
@@ -124,6 +136,10 @@ public class WarehouseInfo {
                 .setNum_unfinished_backup_jobs(numUnfinishedBackupJobs)
                 .setNum_unfinished_restore_jobs(numUnfinishedRestoreJobs)
                 .setLast_finished_job_timestamp_ms(lastFinishedJobTimestampMs);
+        if (cngroupLoads != null && !cngroupLoads.isEmpty()) {
+            info.setCngroup_loads(cngroupLoads);
+        }
+        return info;
     }
 
     public static WarehouseInfo fromThrift(TWarehouseInfo tinfo) {
@@ -134,6 +150,9 @@ public class WarehouseInfo {
         info.numUnfinishedBackupJobs = tinfo.getNum_unfinished_backup_jobs();
         info.numUnfinishedRestoreJobs = tinfo.getNum_unfinished_restore_jobs();
         info.lastFinishedJobTimestampMs = tinfo.getLast_finished_job_timestamp_ms();
+        if (tinfo.isSetCngroup_loads()) {
+            info.cngroupLoads = tinfo.getCngroup_loads();
+        }
         return info;
     }
 
@@ -155,13 +174,14 @@ public class WarehouseInfo {
                 numUnfinishedBackupJobs == that.numUnfinishedBackupJobs &&
                 numUnfinishedRestoreJobs == that.numUnfinishedRestoreJobs &&
                 lastFinishedJobTimestampMs == that.lastFinishedJobTimestampMs &&
-                Objects.equals(warehouse, that.warehouse);
+                Objects.equals(warehouse, that.warehouse) &&
+                Objects.equals(cngroupLoads, that.cngroupLoads);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(warehouse, id, numUnfinishedQueryJobs, numUnfinishedLoadJobs, numUnfinishedBackupJobs,
-                numUnfinishedRestoreJobs, lastFinishedJobTimestampMs);
+                numUnfinishedRestoreJobs, lastFinishedJobTimestampMs, cngroupLoads);
     }
 
     @Override
@@ -174,6 +194,7 @@ public class WarehouseInfo {
                 ", numUnfinishedBackupJobs=" + numUnfinishedBackupJobs +
                 ", numUnfinishedRestoreJobs=" + numUnfinishedRestoreJobs +
                 ", lastFinishedJobTimestampMs=" + lastFinishedJobTimestampMs +
+                ", cngroupLoads=" + cngroupLoads +
                 '}';
     }
 }
