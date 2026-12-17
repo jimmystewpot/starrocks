@@ -24,9 +24,28 @@ java {
 
 dependencies {
     implementation(project(":fe-core"))
+    implementation(project(":fe-parser"))
+    implementation(project(":fe-spi"))
+    implementation(project(":fe-type"))
+    implementation(project(":fe-utils"))
 
+    implementation("com.google.code.gson:gson")
+    implementation("com.google.guava:guava")
+    implementation("com.starrocks:starmanager")
+    implementation("org.apache.logging.log4j:log4j-api")
+    implementation("org.apache.thrift:libthrift") {
+        exclude(group = "org.apache.tomcat.embed", module = "tomcat-embed-core")
+        exclude(group = "org.apache.tomcat", module = "tomcat-annotations-api")
+    }
+
+    testImplementation("com.starrocks:starclient")
+    testImplementation("org.apache.commons:commons-pool2")
+    testImplementation("org.apache.logging.log4j:log4j-core")
     testImplementation("org.junit.jupiter:junit-jupiter")
-    testImplementation("org.mockito:mockito-core")
+    testImplementation("org.mockito:mockito-inline:4.11.0")
+    // Force ByteBuddy 1.14.9+ for Java 21 class file format support (mirroring fe-core)
+    testImplementation("net.bytebuddy:byte-buddy:1.14.9")
+    testImplementation("net.bytebuddy:byte-buddy-agent:1.14.9")
     testImplementation("org.assertj:assertj-core:3.24.2")
     testImplementation("com.github.hazendaz.jmockit:jmockit")
 }
@@ -38,8 +57,10 @@ tasks.test {
     forkEvery = 1
     maxHeapSize = "2048m"
 
+    systemProperty("starrocks.home", project.ext["starrocks.home"] as String)
+    systemProperty("java.security.manager", "allow")
+
     val jmockitPath = configurations.testCompileClasspath.get().find { it.name.contains("jmockit") }?.absolutePath
-    val mockitoPath = configurations.testCompileClasspath.get().find { it.name.contains("mockito-core") }?.absolutePath
     val agentArgs = mutableListOf(
         "-Djdk.attach.allowAttachSelf",
         "-Duser.timezone=Asia/Shanghai",
@@ -47,15 +68,24 @@ tasks.test {
         "--add-opens", "java.base/java.lang.reflect=ALL-UNNAMED",
         "--add-opens", "java.base/java.lang.invoke=ALL-UNNAMED",
         "--add-opens", "java.base/java.io=ALL-UNNAMED",
+        "--add-opens", "java.base/java.math=ALL-UNNAMED",
+        "--add-opens", "java.base/java.net=ALL-UNNAMED",
+        "--add-opens", "java.base/java.nio=ALL-UNNAMED",
+        "--add-opens", "java.base/java.text=ALL-UNNAMED",
+        "--add-opens", "java.base/java.time=ALL-UNNAMED",
         "--add-opens", "java.base/java.util=ALL-UNNAMED",
+        "--add-opens", "java.base/java.util.stream=ALL-UNNAMED",
+        "--add-opens", "java.base/java.util.regex=ALL-UNNAMED",
         "--add-opens", "java.base/java.util.concurrent=ALL-UNNAMED",
         "--add-opens", "java.base/java.util.concurrent.atomic=ALL-UNNAMED",
+        "--add-opens", "java.base/sun.nio.ch=ALL-UNNAMED",
+        "--add-opens", "java.base/sun.security.ssl=ALL-UNNAMED",
+        "--add-opens", "java.base/sun.security.x509=ALL-UNNAMED",
+        "--add-opens", "java.base/jdk.internal.misc=ALL-UNNAMED",
+        "--add-opens", "java.management/sun.management=ALL-UNNAMED",
     )
     if (jmockitPath != null) {
         agentArgs.add("-javaagent:${jmockitPath}")
-    }
-    if (mockitoPath != null) {
-        agentArgs.add("-javaagent:${mockitoPath}")
     }
     jvmArgs(agentArgs)
 }

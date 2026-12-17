@@ -40,6 +40,7 @@ import com.starrocks.persist.EditLog;
 import com.starrocks.persist.EditLogException;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.WALApplier;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.VariableMgr;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.scheduler.Constants;
@@ -62,13 +63,23 @@ import com.starrocks.sql.ast.warehouse.CreateWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.DropWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.ResumeWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.SuspendWarehouseStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.EnableDisableCnGroupStmt;
 import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TCNGroupLoadInfo;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TxnStateCallbackFactory;
 import com.starrocks.type.IntegerType;
 import com.starrocks.warehouse.Warehouse;
+import com.starrocks.warehouse.cngroup.CRAcquireContext;
+import com.starrocks.warehouse.cngroup.CRAcquireStrategy;
+import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.LazyComputeResource;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -86,6 +97,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -787,6 +799,507 @@ public class MultiWarehouseManagerTest {
             executor.shutdownNow();
             Config.enable_trace_historical_node = prevTraceHistorical;
         }
+    }
+
+    @Test
+    public void testCNGroupDdlLifecycleValidationAndFlags() throws Exception {
+        int prevMaxCNGroups = Config.warehouse_max_cngroups_per_warehouse;
+        try {
+            Config.warehouse_max_cngroups_per_warehouse = 2;
+            manager.createWarehouse(new CreateWarehouseStmt(
+                    false, "wh_cg", Map.of("size", "x4", "replica_num", "2"), "main"));
+            ManagedWarehouse initial = (ManagedWarehouse) manager.getWarehouse("wh_cg");
+            long whId = initial.getId();
+            assertThat(manager.hasMultipleCNGroups(whId)).isFalse();
+            assertThat(manager.hasMultipleCNGroups(WarehouseManager.DEFAULT_WAREHOUSE_ID)).isFalse();
+
+            List<String> events = new ArrayList<>();
+            manager.getWarehouseListeners().add(new ExtendedWarehouseEventListener() {
+                @Override
+                public void onCreateWarehouse(Warehouse wh) {
+                }
+
+                @Override
+                public void onDropWarehouse(Warehouse wh) {
+                }
+
+                @Override
+                public void onCreateCNGroup(Warehouse wh, long workerGroupId) {
+                }
+
+                @Override
+                public void onDropCNGroup(Warehouse wh, long workerGroupId) {
+                }
+
+                @Override
+                public void onAlterWarehouse(Warehouse wh) {
+                    events.add("alter:" + wh.getName());
+                }
+
+                @Override
+                public void onCreateCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    events.add("createCG:" + cg.getName());
+                }
+
+                @Override
+                public void onDropCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    events.add("dropCG:" + cg.getName());
+                }
+
+                @Override
+                public void onEnableCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    events.add("enableCG:" + cg.getName());
+                }
+
+                @Override
+                public void onDisableCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    events.add("disableCG:" + cg.getName());
+                }
+            });
+
+            // Shared-nothing mode rejects all CNGroup DDLs
+            sharedDataMode.set(false);
+            assertThatThrownBy(() -> manager.createCnGroup(
+                    new CreateCnGroupStmt(false, "wh_cg", "cg_burst_1", "", Map.of())))
+                    .isInstanceOf(DdlException.class)
+                    .satisfies(t -> assertThat(((DdlException) t).getErrorCode())
+                            .isEqualTo(ErrorCode.ERR_NOT_SUPPORTED_STATEMENT_IN_SHARED_NOTHING_MODE));
+            assertThatThrownBy(() -> manager.dropCnGroup(
+                    new DropCnGroupStmt(false, "wh_cg", "cg_burst_1", false)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.enableCnGroup(
+                    new EnableDisableCnGroupStmt("wh_cg", "cg_burst_1", true)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.disableCnGroup(
+                    new EnableDisableCnGroupStmt("wh_cg", "cg_burst_1", false)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.alterCnGroup(
+                    new AlterCnGroupStmt("wh_cg", "cg_burst_1", Map.of("priority", "10"))))
+                    .isInstanceOf(DdlException.class);
+            sharedDataMode.set(true);
+
+            // Reject default_warehouse for all CNGroup DDLs
+            assertThatThrownBy(() -> manager.createCnGroup(
+                    new CreateCnGroupStmt(false, WarehouseManager.DEFAULT_WAREHOUSE_NAME, "cg_1", "", Map.of())))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.dropCnGroup(
+                    new DropCnGroupStmt(false, WarehouseManager.DEFAULT_WAREHOUSE_NAME, "cg_1", false)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.enableCnGroup(
+                    new EnableDisableCnGroupStmt(WarehouseManager.DEFAULT_WAREHOUSE_NAME, "cg_1", true)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.disableCnGroup(
+                    new EnableDisableCnGroupStmt(WarehouseManager.DEFAULT_WAREHOUSE_NAME, "cg_1", false)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.alterCnGroup(
+                    new AlterCnGroupStmt(WarehouseManager.DEFAULT_WAREHOUSE_NAME, "cg_1", Map.of("priority", "10"))))
+                    .isInstanceOf(DdlException.class);
+
+            // Reject default_cngroup create/drop/disable and replica_num alter
+            assertThatThrownBy(() -> manager.createCnGroup(
+                    new CreateCnGroupStmt(true, "wh_cg", CNGroupMeta.DEFAULT_CNGROUP_NAME, "", Map.of())))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.dropCnGroup(
+                    new DropCnGroupStmt(true, "wh_cg", CNGroupMeta.DEFAULT_CNGROUP_NAME, true)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.disableCnGroup(
+                    new EnableDisableCnGroupStmt("wh_cg", CNGroupMeta.DEFAULT_CNGROUP_NAME, false)))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> manager.alterCnGroup(
+                    new AlterCnGroupStmt("wh_cg", CNGroupMeta.DEFAULT_CNGROUP_NAME, Map.of("replica_num", "3"))))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("ALTER WAREHOUSE");
+
+            // Valid property alter on default_cngroup (comment + concurrency limit) succeeds
+            manager.alterCnGroup(new AlterCnGroupStmt(
+                    "wh_cg", CNGroupMeta.DEFAULT_CNGROUP_NAME,
+                    Map.of("comment", "primary group", "query_queue_concurrency_limit", "16")));
+            CNGroupMeta alteredPrimary = ((ManagedWarehouse) manager.getWarehouse("wh_cg"))
+                    .getCNGroupByName(CNGroupMeta.DEFAULT_CNGROUP_NAME);
+            assertThat(alteredPrimary.getComment()).isEqualTo("primary group");
+            assertThat(alteredPrimary.getProperty("query_queue_concurrency_limit")).contains("16");
+            events.clear();
+
+            // ADD CNGROUP inherits warehouse size/replica_num and extracts comment from properties
+            manager.createCnGroup(new CreateCnGroupStmt(
+                    false, "wh_cg", "cg_burst_1", "",
+                    Map.of("priority", "50", "min_routable_nodes", "2", "comment", "burst pool")));
+            ManagedWarehouse afterAdd = (ManagedWarehouse) manager.getWarehouse("wh_cg");
+            assertThat(manager.hasMultipleCNGroups(whId)).isTrue();
+            CNGroupMeta burst = afterAdd.getCNGroupByName("cg_burst_1");
+            assertThat(burst).isNotNull();
+            assertThat(burst.isEnabled()).isTrue();
+            assertThat(burst.getComment()).isEqualTo("burst pool");
+            assertThat(burst.getPriority()).isEqualTo(50);
+            assertThat(burst.getMinRoutableNodes()).isEqualTo(2);
+            assertThat(burst.getProperties())
+                    .containsEntry("size", "x4")
+                    .containsEntry("replica_num", "2")
+                    .doesNotContainKey("comment");
+            Mockito.verify(starOSAgent, Mockito.times(2)).createWorkerGroup("x4", 2);
+
+            // IF NOT EXISTS succeeds idempotently without StarMgr or EditLog call
+            Mockito.clearInvocations(editLog, starOSAgent);
+            manager.createCnGroup(new CreateCnGroupStmt(true, "wh_cg", "cg_burst_1", "", Map.of()));
+            Mockito.verifyNoInteractions(editLog, starOSAgent);
+
+            // Duplicate without IF NOT EXISTS throws ERR_CNGROUP_EXISTS
+            assertThatThrownBy(() -> manager.createCnGroup(
+                    new CreateCnGroupStmt(false, "wh_cg", "cg_burst_1", "", Map.of())))
+                    .isInstanceOf(DdlException.class)
+                    .satisfies(t -> assertThat(((DdlException) t).getErrorCode())
+                            .isEqualTo(ErrorCode.ERR_CNGROUP_EXISTS));
+
+            // Exceeding warehouse_max_cngroups_per_warehouse (2) rejected
+            assertThatThrownBy(() -> manager.createCnGroup(
+                    new CreateCnGroupStmt(false, "wh_cg", "cg_burst_2", "", Map.of())))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("maximum");
+
+            // ALTER WAREHOUSE replica_num syncs default_cngroup without mutating secondary cg_burst_1
+            manager.alterWarehouse(new AlterWarehouseStmt("wh_cg", Map.of("replica_num", "3")));
+            ManagedWarehouse afterWhAlter = (ManagedWarehouse) manager.getWarehouse("wh_cg");
+            assertThat(afterWhAlter.getProperty("replica_num")).contains("3");
+            assertThat(afterWhAlter.getCNGroupByName(CNGroupMeta.DEFAULT_CNGROUP_NAME).getProperty("replica_num"))
+                    .contains("3");
+            assertThat(afterWhAlter.getCNGroupByName("cg_burst_1").getProperty("replica_num"))
+                    .contains("2");
+
+            // DISABLE sets disabledTimeMs; second DISABLE is idempotent and preserves disabledTimeMs
+            manager.disableCnGroup(new EnableDisableCnGroupStmt("wh_cg", "cg_burst_1", false));
+            CNGroupMeta disabled = ((ManagedWarehouse) manager.getWarehouse("wh_cg")).getCNGroupByName("cg_burst_1");
+            assertThat(disabled.isEnabled()).isFalse();
+            long firstDisabledTime = disabled.getDisabledTimeMs();
+            assertThat(firstDisabledTime).isGreaterThan(0L);
+
+            Thread.sleep(5L);
+            Mockito.clearInvocations(editLog);
+            manager.disableCnGroup(new EnableDisableCnGroupStmt("wh_cg", "cg_burst_1", false));
+            Mockito.verify(editLog, Mockito.never()).logJsonObject(Mockito.anyShort(), Mockito.any(), Mockito.any());
+            assertThat(((ManagedWarehouse) manager.getWarehouse("wh_cg")).getCNGroupByName("cg_burst_1")
+                    .getDisabledTimeMs()).isEqualTo(firstDisabledTime);
+
+            // MODIFY CNGROUP while disabled preserves disabledTimeMs and updates StarMgr replica_num
+            manager.alterCnGroup(new AlterCnGroupStmt(
+                    "wh_cg", "cg_burst_1", Map.of("replica_num", "4", "priority", "20", "comment", "updated burst")));
+            Mockito.verify(starOSAgent).updateWorkerGroup(burst.getWorkerGroupId(), 4);
+            CNGroupMeta alteredBurst = ((ManagedWarehouse) manager.getWarehouse("wh_cg")).getCNGroupByName("cg_burst_1");
+            assertThat(alteredBurst.isEnabled()).isFalse();
+            assertThat(alteredBurst.getDisabledTimeMs()).isEqualTo(firstDisabledTime);
+            assertThat(alteredBurst.getPriority()).isEqualTo(20);
+            assertThat(alteredBurst.getComment()).isEqualTo("updated burst");
+            assertThat(alteredBurst.getProperty("replica_num")).contains("4");
+
+            // ENABLE clears disabledTimeMs = 0; second ENABLE is idempotent
+            manager.enableCnGroup(new EnableDisableCnGroupStmt("wh_cg", "cg_burst_1", true));
+            CNGroupMeta reEnabled = ((ManagedWarehouse) manager.getWarehouse("wh_cg")).getCNGroupByName("cg_burst_1");
+            assertThat(reEnabled.isEnabled()).isTrue();
+            assertThat(reEnabled.getDisabledTimeMs()).isZero();
+
+            Mockito.clearInvocations(editLog);
+            manager.enableCnGroup(new EnableDisableCnGroupStmt("wh_cg", "cg_burst_1", true));
+            Mockito.verify(editLog, Mockito.never()).logJsonObject(Mockito.anyShort(), Mockito.any(), Mockito.any());
+
+            // DROP CNGROUP: IF EXISTS succeeds for missing; missing without IF EXISTS throws ERR_UNKNOWN_CNGROUP
+            manager.dropCnGroup(new DropCnGroupStmt(true, "wh_cg", "cg_missing", false));
+            assertThatThrownBy(() -> manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg", "cg_missing", false)))
+                    .isInstanceOf(DdlException.class)
+                    .satisfies(t -> assertThat(((DdlException) t).getErrorCode())
+                            .isEqualTo(ErrorCode.ERR_UNKNOWN_CNGROUP));
+
+            // Attached CN blocks DROP CNGROUP even with FORCE
+            ComputeNode cn = new ComputeNode(7101L, "10.0.5.1", 9050);
+            cn.setWarehouseId(whId);
+            cn.setWorkerGroupId(burst.getWorkerGroupId());
+            systemInfoService.addComputeNode(cn);
+            assertThatThrownBy(() -> manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg", "cg_burst_1", true)))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("compute node");
+            systemInfoService.dropComputeNode(cn);
+
+            // Attached BE blocks DROP CNGROUP even with FORCE
+            Backend be = new Backend(7102L, "10.0.5.2", 9050);
+            be.setWarehouseId(whId);
+            be.setWorkerGroupId(burst.getWorkerGroupId());
+            systemInfoService.addBackend(be);
+            assertThatThrownBy(() -> manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg", "cg_burst_1", true)))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("backend");
+            systemInfoService.dropBackend(be);
+
+            // Active/pending slots block non-FORCE DROP CNGROUP; FORCE bypasses slot check
+            BaseSlotManager slotManager = GlobalStateMgr.getCurrentState().getSlotManager();
+            TCNGroupLoadInfo burstLoad = new TCNGroupLoadInfo()
+                    .setCngroup_id(burst.getId())
+                    .setWorker_group_id(burst.getWorkerGroupId())
+                    .setRunning_queries(1)
+                    .setPending_queries(0);
+            Mockito.when(slotManager.getCNGroupLoadInfos(whId)).thenReturn(List.of(burstLoad));
+            assertThatThrownBy(() -> manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg", "cg_burst_1", false)))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("slot");
+
+            TCNGroupLoadInfo pendingOnlyLoad = new TCNGroupLoadInfo()
+                    .setCngroup_id(burst.getId())
+                    .setWorker_group_id(burst.getWorkerGroupId())
+                    .setRunning_queries(0)
+                    .setPending_queries(2);
+            Mockito.when(slotManager.getCNGroupLoadInfos(whId)).thenReturn(List.of(pendingOnlyLoad));
+            assertThatThrownBy(() -> manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg", "cg_burst_1", false)))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("slot");
+
+            // FORCE drops despite active slot and deletes StarMgr worker group
+            manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg", "cg_burst_1", true));
+            assertThat(((ManagedWarehouse) manager.getWarehouse("wh_cg")).getCNGroupByName("cg_burst_1")).isNull();
+            assertThat(manager.hasMultipleCNGroups(whId)).isFalse();
+            Mockito.verify(starOSAgent).deleteWorkerGroup(burst.getWorkerGroupId());
+
+            assertThat(events).containsExactly(
+                    "createCG:cg_burst_1", "alter:wh_cg",
+                    "alter:wh_cg",
+                    "disableCG:cg_burst_1", "alter:wh_cg",
+                    "alter:wh_cg",
+                    "enableCG:cg_burst_1", "alter:wh_cg",
+                    "dropCG:cg_burst_1", "alter:wh_cg");
+        } finally {
+            Config.warehouse_max_cngroups_per_warehouse = prevMaxCNGroups;
+        }
+    }
+
+    @Test
+    public void testCNGroupStarMgrRollbackAndCreationInProgressGuard() throws Exception {
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_rb", Map.of("size", "x2", "replica_num", "1"), null));
+        assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+
+        // 1. activeCreateCount marks creation in progress during ADD CNGROUP EditLog
+        boolean[] observedInProgress = new boolean[] {false};
+        Mockito.doAnswer(inv -> {
+            observedInProgress[0] = manager.isWarehouseCreationInProgress();
+            Object obj = inv.getArgument(1);
+            WALApplier applier = inv.getArgument(2);
+            if (applier != null) {
+                applier.apply(obj);
+            }
+            return null;
+        }).when(editLog).logJsonObject(Mockito.eq(OperationType.OP_ALTER_WAREHOUSE),
+                Mockito.any(), Mockito.any(WALApplier.class));
+
+        manager.createCnGroup(new CreateCnGroupStmt(false, "wh_rb", "cg_ok", "", Map.of("replica_num", "2")));
+        assertThat(observedInProgress[0]).isTrue();
+        assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+        long okWgId = ((ManagedWarehouse) manager.getWarehouse("wh_rb")).getCNGroupByName("cg_ok").getWorkerGroupId();
+
+        // 2. EditLog failure during ADD CNGROUP cleans up StarMgr worker group and resets activeCreateCount
+        Mockito.doThrow(new EditLogException("bdbje add cngroup failed"))
+                .when(editLog).logJsonObject(Mockito.eq(OperationType.OP_ALTER_WAREHOUSE),
+                        Mockito.any(), Mockito.any(WALApplier.class));
+        assertThatThrownBy(() -> manager.createCnGroup(
+                new CreateCnGroupStmt(false, "wh_rb", "cg_fail", "", Map.of())))
+                .isInstanceOf(EditLogException.class);
+        assertThat(manager.isWarehouseCreationInProgress()).isFalse();
+        assertThat(((ManagedWarehouse) manager.getWarehouse("wh_rb")).getCNGroupByName("cg_fail")).isNull();
+        // Primary was 5001, cg_ok was 5002, cg_fail was 5003
+        Mockito.verify(starOSAgent).deleteWorkerGroup(5003L);
+
+        // 3. EditLog failure during MODIFY CNGROUP replica_num reverts StarMgr back to old replica (2)
+        assertThatThrownBy(() -> manager.alterCnGroup(
+                new AlterCnGroupStmt("wh_rb", "cg_ok", Map.of("replica_num", "4"))))
+                .isInstanceOf(EditLogException.class);
+        Mockito.verify(starOSAgent).updateWorkerGroup(okWgId, 4);
+        Mockito.verify(starOSAgent).updateWorkerGroup(okWgId, 2);
+        assertThat(((ManagedWarehouse) manager.getWarehouse("wh_rb")).getCNGroupByName("cg_ok")
+                .getProperty("replica_num")).contains("2");
+    }
+
+    @Test
+    public void testDropCNGroupSerializesWithInFlightAddComputeNode() throws Exception {
+        boolean prevTraceHistorical = Config.enable_trace_historical_node;
+        Config.enable_trace_historical_node = false;
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            manager.createWarehouse(new CreateWarehouseStmt(false, "wh_cg_race", Map.of(), null));
+            manager.createCnGroup(new CreateCnGroupStmt(false, "wh_cg_race", "cg_race", "", Map.of()));
+            long cgWgId = ((ManagedWarehouse) manager.getWarehouse("wh_cg_race"))
+                    .getCNGroupByName("cg_race").getWorkerGroupId();
+
+            CountDownLatch addCnInEditLog = new CountDownLatch(1);
+            CountDownLatch allowAddCnCommit = new CountDownLatch(1);
+            Mockito.doAnswer(inv -> {
+                addCnInEditLog.countDown();
+                assertThat(allowAddCnCommit.await(5, TimeUnit.SECONDS)).isTrue();
+                Object obj = inv.getArgument(1);
+                WALApplier applier = inv.getArgument(2);
+                if (applier != null) {
+                    applier.apply(obj);
+                }
+                return null;
+            }).when(editLog).logJsonObject(Mockito.eq(OperationType.OP_ADD_COMPUTE_NODE),
+                    Mockito.any(), Mockito.any(WALApplier.class));
+
+            Future<?> addCnFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    systemInfoService.addComputeNode("10.20.0.1", 9050, "wh_cg_race", "cg_race")));
+            assertThat(addCnInEditLog.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<?> dropCgFuture = executor.submit(() -> runWithThreadStatics(() ->
+                    manager.dropCnGroup(new DropCnGroupStmt(false, "wh_cg_race", "cg_race", true))));
+            assertThatThrownBy(() -> dropCgFuture.get(150, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+
+            allowAddCnCommit.countDown();
+            addCnFuture.get(5, TimeUnit.SECONDS);
+
+            assertThatThrownBy(() -> dropCgFuture.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(DdlException.class)
+                    .satisfies(t -> assertThat(t.getCause().getMessage()).contains("compute node"));
+            assertThat(((ManagedWarehouse) manager.getWarehouse("wh_cg_race")).getCNGroupByName("cg_race"))
+                    .isNotNull();
+            Mockito.verify(starOSAgent, Mockito.never()).deleteWorkerGroup(cgWgId);
+        } finally {
+            executor.shutdownNow();
+            Config.enable_trace_historical_node = prevTraceHistorical;
+        }
+    }
+
+    @Test
+    public void testLazyComputeResourceNameUnwrappingWithoutMaterialization() throws Exception {
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_bi", Map.of(), null));
+        long whBiId = manager.getWarehouse("wh_bi").getId();
+
+        CNGroupComputeResource burstRes = CNGroupComputeResource.of(whBiId, 5002L, 2002L, "cg_burst_1");
+        AtomicInteger supplierCalls = new AtomicInteger(0);
+        LazyComputeResource lazyBurst = LazyComputeResource.of(whBiId, () -> {
+            supplierCalls.incrementAndGet();
+            return burstRes;
+        });
+
+        // Uninitialized LazyComputeResource must NOT materialize
+        assertThat(manager.getComputeResourceName(lazyBurst)).isEmpty();
+        assertThat(manager.getWarehouseComputeResourceName(lazyBurst)).isEqualTo("wh_bi");
+        assertThat(supplierCalls.get()).isZero();
+        assertThat(lazyBurst.isInitialized()).isFalse();
+
+        // After materialization, unwraps to CNGroup name
+        ComputeResource materialized = lazyBurst.get();
+        assertThat(materialized).isEqualTo(burstRes);
+        assertThat(supplierCalls.get()).isEqualTo(1);
+        assertThat(manager.getComputeResourceName(lazyBurst)).isEqualTo("cg_burst_1");
+        assertThat(manager.getWarehouseComputeResourceName(lazyBurst)).isEqualTo("wh_bi(cg_burst_1)");
+
+        // Direct CNGroupComputeResource and stock WarehouseComputeResource
+        assertThat(manager.getComputeResourceName(burstRes)).isEqualTo("cg_burst_1");
+        assertThat(manager.getWarehouseComputeResourceName(burstRes)).isEqualTo("wh_bi(cg_burst_1)");
+
+        WarehouseComputeResource stockRes = WarehouseComputeResource.of(whBiId);
+        assertThat(manager.getComputeResourceName(stockRes)).isEmpty();
+        assertThat(manager.getWarehouseComputeResourceName(stockRes)).isEqualTo("wh_bi");
+
+        // Null and shared-nothing mode safety
+        assertThat(manager.getComputeResourceName(null)).isEmpty();
+        assertThat(manager.getWarehouseComputeResourceName(null)).isEmpty();
+        sharedDataMode.set(false);
+        assertThat(manager.getWarehouseComputeResourceName(burstRes)).isEmpty();
+        sharedDataMode.set(true);
+    }
+
+    @Test
+    public void testPerFeInFlightCounterIdempotencyAndConcurrency() throws Exception {
+        ConnectContext ctx1 = new ConnectContext();
+        ConnectContext ctx2 = new ConnectContext();
+
+        // Null / negative guards
+        manager.recordInFlightComputeResource(null, 5001L);
+        manager.recordInFlightComputeResource(ctx1, -1L);
+        manager.releaseInFlightComputeResource(null);
+        assertThat(manager.getInFlightCount(5001L)).isZero();
+        assertThat(manager.getInFlightCount(-1L)).isZero();
+
+        // Record, re-bind to another worker group, and idempotent double release
+        manager.recordInFlightComputeResource(ctx1, 5001L);
+        assertThat(manager.getInFlightCount(5001L)).isEqualTo(1);
+
+        manager.recordInFlightComputeResource(ctx1, 5002L);
+        assertThat(manager.getInFlightCount(5001L)).isZero();
+        assertThat(manager.getInFlightCount(5002L)).isEqualTo(1);
+
+        manager.releaseInFlightComputeResource(ctx1);
+        manager.releaseInFlightComputeResource(ctx1);
+        manager.releaseInFlightComputeResource(ctx2);
+        assertThat(manager.getInFlightCount(5001L)).isZero();
+        assertThat(manager.getInFlightCount(5002L)).isZero();
+
+        // 50-thread concurrent increment + release (including double releases) returns cleanly to 0
+        int threads = 50;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>(threads);
+        try {
+            for (int i = 0; i < threads; i++) {
+                final long wgId = (i % 2 == 0) ? 6001L : 6002L;
+                futures.add(pool.submit(() -> {
+                    ConnectContext ctx = new ConnectContext();
+                    try {
+                        start.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    manager.recordInFlightComputeResource(ctx, wgId);
+                    manager.releaseInFlightComputeResource(ctx);
+                    manager.releaseInFlightComputeResource(ctx);
+                }));
+            }
+            start.countDown();
+            for (Future<?> f : futures) {
+                f.get(5, TimeUnit.SECONDS);
+            }
+            assertThat(manager.getInFlightCount(6001L)).isZero();
+            assertThat(manager.getInFlightCount(6002L)).isZero();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDropWarehouseInvalidatesProviderPerWarehouseMaps() throws Exception {
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_inval_drop", Map.of(), null));
+        manager.createCnGroup(new CreateCnGroupStmt(false, "wh_inval_drop", "cg_burst_1", "", Map.of()));
+        ManagedWarehouse wh = (ManagedWarehouse) manager.getWarehouse("wh_inval_drop");
+        long whId = wh.getId();
+        long primaryWg = wh.getPrimaryWorkerGroupId();
+        long burstWg = wh.getCNGroupByName("cg_burst_1").getWorkerGroupId();
+
+        ComputeNode cn1 = new ComputeNode(8101L, "10.0.8.1", 9050);
+        cn1.setWarehouseId(whId);
+        cn1.setWorkerGroupId(primaryWg);
+        cn1.setAlive(true);
+        systemInfoService.addComputeNode(cn1);
+
+        ComputeNode cn2 = new ComputeNode(8102L, "10.0.8.2", 9050);
+        cn2.setWarehouseId(whId);
+        cn2.setWorkerGroupId(burstWg);
+        cn2.setAlive(true);
+        systemInfoService.addComputeNode(cn2);
+
+        Mockito.when(gsm.isLeader()).thenReturn(true);
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(primaryWg)).thenReturn(List.of(8101L));
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(burstWg)).thenReturn(List.of(8102L));
+
+        MultiWarehouseComputeResourceProvider provider =
+                (MultiWarehouseComputeResourceProvider) manager.getComputeResourceProvider();
+        CRAcquireContext randomCtx = CRAcquireContext.of(whId, CRAcquireStrategy.RANDOM, null,
+                CRAcquireContext.Intent.READ_QUERY, null);
+        assertThat(provider.acquireComputeResource(wh, randomCtx)).isPresent();
+        assertThat(provider.hasRoundRobinCursorForTesting(whId)).isTrue();
+        assertThat(provider.hasSelectionLockForTesting(whId)).isTrue();
+
+        systemInfoService.dropComputeNode(cn1);
+        systemInfoService.dropComputeNode(cn2);
+        manager.dropWarehouse(new DropWarehouseStmt(false, "wh_inval_drop"));
+
+        assertThat(provider.hasRoundRobinCursorForTesting(whId)).isFalse();
+        assertThat(provider.hasSelectionLockForTesting(whId)).isFalse();
     }
 
     @FunctionalInterface

@@ -283,4 +283,187 @@ public class WarehousePropertyValidatorTest {
                 .containsEntry(WarehousePropertyValidator.PROP_REPLICA_NUM, "2")
                 .doesNotContainKey(WarehousePropertyValidator.PROP_COMMENT);
     }
+
+    @Test
+    public void testWarehouseCpuUsedPermilleLimitValidationAndUnset() throws DdlException {
+        Map<String, String> created = WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "800"));
+        assertThat(created)
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "800");
+
+        assertThat(WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "1")))
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "1");
+        assertThat(WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "1000")))
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "1000");
+
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "0")))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "1001")))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "-5")))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "abc")))
+                .isInstanceOf(DdlException.class);
+
+        Map<String, String> altered = WarehousePropertyValidator.validateAlterProperties(
+                created, Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "950"));
+        assertThat(altered)
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "950");
+
+        Map<String, String> unset = WarehousePropertyValidator.validateAlterProperties(
+                altered, Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, ""));
+        assertThat(unset).doesNotContainKey(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT);
+    }
+
+    @Test
+    public void testCNGroupCreatePropertyValidationInheritanceAndRejections() throws DdlException {
+        Map<String, String> whProps = Map.of(
+                WarehousePropertyValidator.PROP_SIZE, "x4",
+                WarehousePropertyValidator.PROP_REPLICA_NUM, "2");
+
+        // Inherits size & replica_num from warehouse, applies CNGroup defaults
+        Map<String, String> inherited = WarehousePropertyValidator.validateCreateCNGroupProperties(null, whProps);
+        assertThat(inherited)
+                .containsEntry(WarehousePropertyValidator.PROP_SIZE, "x4")
+                .containsEntry(WarehousePropertyValidator.PROP_REPLICA_NUM, "2")
+                .containsEntry(WarehousePropertyValidator.PROP_PRIORITY, "100")
+                .containsEntry(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "1");
+
+        // Fallback defaults when warehouseProps is null
+        Map<String, String> fallback = WarehousePropertyValidator.validateCreateCNGroupProperties(Map.of(), null);
+        assertThat(fallback)
+                .containsEntry(WarehousePropertyValidator.PROP_SIZE, "x1")
+                .containsEntry(WarehousePropertyValidator.PROP_REPLICA_NUM, "1")
+                .containsEntry(WarehousePropertyValidator.PROP_PRIORITY, "100")
+                .containsEntry(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "1");
+
+        // Explicit valid values + comment omitted
+        Map<String, String> explicit = new HashMap<>();
+        explicit.put(WarehousePropertyValidator.PROP_SIZE, "x8");
+        explicit.put(WarehousePropertyValidator.PROP_REPLICA_NUM, "3");
+        explicit.put(WarehousePropertyValidator.PROP_PRIORITY, "50");
+        explicit.put(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "4");
+        explicit.put(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "20");
+        explicit.put(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0.85");
+        explicit.put(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "800");
+        explicit.put(WarehousePropertyValidator.PROP_AVAILABILITY_ZONE, "us-east-1a");
+        explicit.put(WarehousePropertyValidator.PROP_COMMENT, "burst pool");
+        Map<String, String> validated = WarehousePropertyValidator.validateCreateCNGroupProperties(explicit, whProps);
+        assertThat(validated)
+                .containsEntry(WarehousePropertyValidator.PROP_SIZE, "x8")
+                .containsEntry(WarehousePropertyValidator.PROP_REPLICA_NUM, "3")
+                .containsEntry(WarehousePropertyValidator.PROP_PRIORITY, "50")
+                .containsEntry(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "4")
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "20")
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0.85")
+                .containsEntry(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "800")
+                .containsEntry(WarehousePropertyValidator.PROP_AVAILABILITY_ZONE, "us-east-1a")
+                .doesNotContainKey(WarehousePropertyValidator.PROP_COMMENT);
+
+        // Reject invalid ranges
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_PRIORITY, "0"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_PRIORITY, "10001"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "0"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "1.1"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "0"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "1001"), whProps))
+                .isInstanceOf(DdlException.class);
+
+        // Reject session.* and unknown/warehouse-only keys
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of("session.query_timeout", "60"), whProps))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("session");
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(WarehousePropertyValidator.PROP_QQ_MAX_QUEUED_QUERIES, "100"), whProps))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of("bogus_key", "1"), whProps))
+                .isInstanceOf(DdlException.class);
+    }
+
+    @Test
+    public void testCNGroupAlterValidationPrimaryReplicaRejectionAndUnset() throws DdlException {
+        Map<String, String> current = WarehousePropertyValidator.validateCreateCNGroupProperties(
+                Map.of(
+                        WarehousePropertyValidator.PROP_SIZE, "x4",
+                        WarehousePropertyValidator.PROP_REPLICA_NUM, "1",
+                        WarehousePropertyValidator.PROP_PRIORITY, "50",
+                        WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "2",
+                        WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "10",
+                        WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "0.8",
+                        WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "750",
+                        WarehousePropertyValidator.PROP_AVAILABILITY_ZONE, "us-east-1a"),
+                Map.of());
+
+        // size is immutable
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateAlterCNGroupProperties(
+                current, Map.of(WarehousePropertyValidator.PROP_SIZE, "x8"), false))
+                .isInstanceOf(DdlException.class);
+
+        // replica_num rejected on primary with clear ALTER WAREHOUSE guidance
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateAlterCNGroupProperties(
+                current, Map.of(WarehousePropertyValidator.PROP_REPLICA_NUM, "2"), true))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("ALTER WAREHOUSE");
+
+        // replica_num allowed on secondary
+        Map<String, String> secUpdated = WarehousePropertyValidator.validateAlterCNGroupProperties(
+                current, Map.of(
+                        WarehousePropertyValidator.PROP_REPLICA_NUM, "2",
+                        WarehousePropertyValidator.PROP_COMMENT, "new comment"),
+                false);
+        assertThat(secUpdated)
+                .containsEntry(WarehousePropertyValidator.PROP_REPLICA_NUM, "2")
+                .doesNotContainKey(WarehousePropertyValidator.PROP_COMMENT);
+
+        // "" unsets mutable properties
+        Map<String, String> unset = WarehousePropertyValidator.validateAlterCNGroupProperties(
+                secUpdated,
+                Map.of(
+                        WarehousePropertyValidator.PROP_PRIORITY, "",
+                        WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "",
+                        WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "",
+                        WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT, "",
+                        WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT, "",
+                        WarehousePropertyValidator.PROP_AVAILABILITY_ZONE, ""),
+                false);
+        assertThat(unset)
+                .doesNotContainKey(WarehousePropertyValidator.PROP_PRIORITY)
+                .doesNotContainKey(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES)
+                .doesNotContainKey(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT)
+                .doesNotContainKey(WarehousePropertyValidator.PROP_QQ_MEM_USED_PCT_LIMIT)
+                .doesNotContainKey(WarehousePropertyValidator.PROP_QQ_CPU_USED_PERMILLE_LIMIT)
+                .doesNotContainKey(WarehousePropertyValidator.PROP_AVAILABILITY_ZONE)
+                .containsEntry(WarehousePropertyValidator.PROP_SIZE, "x4")
+                .containsEntry(WarehousePropertyValidator.PROP_REPLICA_NUM, "2");
+
+        // Reject session.* and unknown keys on alter
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateAlterCNGroupProperties(
+                current, Map.of("session.query_timeout", "30"), false))
+                .isInstanceOf(DdlException.class);
+        assertThatThrownBy(() -> WarehousePropertyValidator.validateAlterCNGroupProperties(
+                current, Map.of("unknown_prop", "1"), false))
+                .isInstanceOf(DdlException.class);
+    }
 }

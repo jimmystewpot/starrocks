@@ -447,6 +447,69 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: ミリ秒
 - 説明: 最後に完了した自動クラスター スナップショットの時刻（ミリ秒のエポック時間）。完了したものがない場合は 0。
 
+## `cngroup_alive_nodes`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。現在この CNGroup を処理している登録済みかつ生存中（alive）のコンピュートノード数（`starrocks_fe_cngroup_alive_nodes` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。
+
+## `cngroup_load_sync_age_ms`
+
+- 単位: ミリ秒
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。Leader FE から同期された CNGroup 負荷スナップショットの経過時間（ミリ秒、`starrocks_fe_cngroup_load_sync_age_ms` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。Leader FE では常に `0` となり、負荷同期が停滞すると Follower および Observer FE で増加します。
+
+## `cngroup_max_cpu_used_permille`
+
+- 単位: -
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。CNGroup 内で最新のリソース報告を持つ生存中のコンピュートノードが報告した最大の CPU 使用率（パーミル、`0`–`1000`、`starrocks_fe_cngroup_max_cpu_used_permille` として公開）。最新の報告を持つ生存ノードがない場合は `0` を返します。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。
+
+## `cngroup_max_mem_used_pct`
+
+- 単位: -
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。CNGroup 内で最新のリソース報告を持つ生存中のコンピュートノードが報告した最大のプロセスメモリ使用率（`0.0`–`1.0` の比率、`starrocks_fe_cngroup_max_mem_used_pct` として公開）。最新の報告を持つ生存ノードがない場合は `0.0` を返します。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。
+
+## `cngroup_query_queue_max_slots`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。対象 CNGroup のクエリキューで利用可能な最大物理スロット数（`starrocks_fe_cngroup_query_queue_max_slots` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。Query Queue V2（`enable_query_queue_v2`）が無効、CNGroup が無効、またはノード数が 0 にスケールインされている場合は `0` を返します。
+
+## `cngroup_query_queue_oldest_pending_wait_sec`
+
+- 単位: 秒
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。対象 CNGroup のクエリキューで最も長く待機しているクエリの待機時間（秒、`starrocks_fe_cngroup_query_queue_oldest_pending_wait_sec` として公開）。待機中のクエリがない場合は `0.0` を返します。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。クエリキューのスケジューリングは Leader FE で実行されるため、Leader 以外の FE では `0.0` を報告します。
+
+## `cngroup_query_queue_pending`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。対象 CNGroup のクエリキューで待機中のクエリ数（`starrocks_fe_cngroup_query_queue_pending` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。クエリキューのスケジューリングは Leader FE で実行されるため、Leader 以外の FE では `0` を報告します。
+
+## `cngroup_query_queue_remain_slots`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。対象 CNGroup のクエリキューにおける残り利用可能物理スロット数（`starrocks_fe_cngroup_query_queue_remain_slots` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。Query Queue V2（`enable_query_queue_v2`）が無効、CNGroup が無効、ノード数が 0 にスケールインされている、または全スロットが使用中の場合は `0` を返します。
+
+## `cngroup_query_queue_running`
+
+- 単位: カウント
+- タイプ: 瞬間
+- ラベル: `warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 説明: 共有データマルチ Warehouse モード専用。対象 CNGroup のクエリキューで割り当て済みスロットを保持して実行中のクエリ数（`starrocks_fe_cngroup_query_queue_running` として公開）。`enable_multi_warehouse` と `enable_collect_warehouse_metrics` がともに `true` の場合にのみ報告されます。クエリキューのスケジューリングは Leader FE で実行されるため、Leader 以外の FE では `0` を報告します。
+
 ## `column_metadata_mem_bytes`
 
 - 単位: バイト

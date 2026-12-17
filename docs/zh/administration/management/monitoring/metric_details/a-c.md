@@ -447,6 +447,69 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：毫秒
 - 描述：最近一次完成的自动化集群快照的时间（毫秒时间戳）；若从未完成则为 0。
 
+## `cngroup_alive_nodes`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。当前服务于该 CNGroup 的已注册且存活（alive）的计算节点数量（导出指标名为 `starrocks_fe_cngroup_alive_nodes`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。
+
+## `cngroup_load_sync_age_ms`
+
+- 单位：毫秒
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。从 Leader FE 同步的 CNGroup 负载快照的当前留存时长（毫秒，导出指标名为 `starrocks_fe_cngroup_load_sync_age_ms`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。在 Leader FE 上恒为 `0`；若同步停滞，该值会在 Follower 和 Observer FE 上持续增长。
+
+## `cngroup_max_cpu_used_permille`
+
+- 单位：-
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 CNGroup 中具有最新有效资源上报的存活计算节点所上报的最高 CPU 使用率（千分比，`0`–`1000`，导出指标名为 `starrocks_fe_cngroup_max_cpu_used_permille`）；若没有存活节点具有最新上报，则为 `0`。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。
+
+## `cngroup_max_mem_used_pct`
+
+- 单位：-
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 CNGroup 中具有最新有效资源上报的存活计算节点所上报的最高进程内存使用比例（`0.0`–`1.0`，导出指标名为 `starrocks_fe_cngroup_max_mem_used_pct`）；若没有存活节点具有最新上报，则为 `0.0`。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。
+
+## `cngroup_query_queue_max_slots`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 CNGroup 查询队列可用的最大物理槽位（Slot）数（导出指标名为 `starrocks_fe_cngroup_query_queue_max_slots`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。当 Query Queue V2（`enable_query_queue_v2`）未启用、CNGroup 已禁用或缩容至 0 个节点时，返回 `0`。
+
+## `cngroup_query_queue_oldest_pending_wait_sec`
+
+- 单位：秒
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 CNGroup 查询队列中等待时间最长的排队查询已等待的时长（秒，导出指标名为 `starrocks_fe_cngroup_query_queue_oldest_pending_wait_sec`）；若当前没有排队查询，则返回 `0.0`。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。由于查询队列调度在 Leader FE 上执行，非 Leader FE 上报 `0.0`。
+
+## `cngroup_query_queue_pending`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。当前在该 CNGroup 查询队列中排队等待的查询数量（导出指标名为 `starrocks_fe_cngroup_query_queue_pending`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。由于查询队列调度在 Leader FE 上执行，非 Leader FE 上报 `0`。
+
+## `cngroup_query_queue_remain_slots`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。该 CNGroup 查询队列中当前剩余可用的物理槽位（Slot）数（导出指标名为 `starrocks_fe_cngroup_query_queue_remain_slots`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。当 Query Queue V2（`enable_query_queue_v2`）未启用、CNGroup 已禁用、缩容至 0 个节点或全部槽位已分配时，返回 `0`。
+
+## `cngroup_query_queue_running`
+
+- 单位：计数
+- 类型：瞬时
+- 标签：`warehouse_id`、`warehouse_name`、`cngroup_id`、`cngroup_name`、`worker_group_id`
+- 描述：仅适用于存算分离多 Warehouse 模式。当前在该 CNGroup 查询队列中持有已分配槽位并正在运行的查询数量（导出指标名为 `starrocks_fe_cngroup_query_queue_running`）。仅当 `enable_multi_warehouse` 和 `enable_collect_warehouse_metrics` 均为 `true` 时上报。由于查询队列调度在 Leader FE 上执行，非 Leader FE 上报 `0`。
+
 ## `column_metadata_mem_bytes`
 
 - 单位：字节
