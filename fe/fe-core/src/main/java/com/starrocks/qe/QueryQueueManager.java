@@ -232,8 +232,10 @@ public class QueryQueueManager {
         LogicalSlot slot = new LogicalSlot(coord.getQueryId(), frontend.getNodeName(), warehouseId,
                 groupId, numSlots, expiredPendingTimeMs, expiredAllocatedTimeMs,
                 frontend.getStartTime(), numFragments, pipelineDop, context.getSessionVariable().getExecMode());
-        if (coord.getJobSpec() != null && coord.getJobSpec().getComputeResource() != null) {
-            slot.setWorkerGroupId(coord.getJobSpec().getComputeResource().getWorkerGroupId());
+        long workerGroupId = QueryQueueOptions.resolveSlotWorkerGroupId(
+                warehouseId, coord.getJobSpec().getComputeResource());
+        if (workerGroupId != LogicalSlot.ABSENT_WORKER_GROUP_ID) {
+            slot.setWorkerGroupId(workerGroupId);
         }
         return slot;
     }

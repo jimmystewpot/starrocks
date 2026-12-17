@@ -1018,6 +1018,7 @@ public class StmtExecutor {
             context.clearWarnings();
         }
 
+        context.setStatisticsJob(false);
         context.prepareComputeResourceForStatement(!isInternalStmt && parsedStmt instanceof QueryStatement);
 
         SessionVariable sessionVariableBackup = context.getSessionVariable();
