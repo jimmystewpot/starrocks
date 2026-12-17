@@ -19,12 +19,19 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.Config;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.BackendResourceStat;
+import com.starrocks.system.ComputeNode;
+import com.starrocks.warehouse.cngroup.ComputeResourceProvider;
 import org.apache.commons.lang3.EnumUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 public class QueryQueueOptions {
     private static final Logger LOG = LogManager.getLogger(QueryQueueOptions.class);
@@ -37,10 +44,17 @@ public class QueryQueueOptions {
         if (!coord.getJobSpec().isEnableQueue() || !coord.getJobSpec().isNeedQueued()) {
             return new QueryQueueOptions(false, V2.DEFAULT);
         }
-        return createFromEnv(coord.getCurrentWarehouseId());
+        long workerGroupId = (coord.getJobSpec() != null && coord.getJobSpec().getComputeResource() != null)
+                ? coord.getJobSpec().getComputeResource().getWorkerGroupId()
+                : LogicalSlot.ABSENT_WORKER_GROUP_ID;
+        return createFromEnv(coord.getCurrentWarehouseId(), workerGroupId);
     }
 
     public static QueryQueueOptions createFromEnv(long warehouseId) {
+        return createFromEnv(warehouseId, LogicalSlot.ABSENT_WORKER_GROUP_ID);
+    }
+
+    public static QueryQueueOptions createFromEnv(long warehouseId, long workerGroupId) {
         // if coord's warehouse is not set, use default
         final BaseSlotManager slotManager = GlobalStateMgr.getCurrentState().getSlotManager();
         if (!slotManager.isEnableQueryQueueV2(warehouseId)) {
@@ -53,16 +67,63 @@ public class QueryQueueOptions {
         }
 
         SlotEstimatorFactory.EstimatorPolicy estimatorPolicy = SlotEstimatorFactory.getEstimatorPolicy();
+        int numWorkers;
+        int avgCores;
+        long avgMemLimitBytes;
+
+        List<ComputeNode> cnGroupNodes = resolveAliveCNGroupNodes(warehouseId, workerGroupId);
+        if (!cnGroupNodes.isEmpty()) {
+            numWorkers = cnGroupNodes.size();
+            long totalCores = 0;
+            long totalMemLimitBytes = 0;
+            for (ComputeNode node : cnGroupNodes) {
+                totalCores += Math.max(1, node.getCpuCores());
+                totalMemLimitBytes += Math.max(0L, node.getMemLimitBytes());
+            }
+            avgCores = Math.max(1, (int) (totalCores / numWorkers));
+            avgMemLimitBytes = totalMemLimitBytes / numWorkers;
+        } else {
+            numWorkers = BackendResourceStat.getInstance().getNumBes(warehouseId);
+            avgCores = BackendResourceStat.getInstance().getAvgNumCoresOfBe(warehouseId);
+            avgMemLimitBytes = BackendResourceStat.getInstance().getAvgMemLimitBytes(warehouseId);
+        }
+
         final V2 v2 = new V2(Config.query_queue_v2_concurrency_level,
-                BackendResourceStat.getInstance().getNumBes(warehouseId),
-                BackendResourceStat.getInstance().getAvgNumCoresOfBe(warehouseId),
-                BackendResourceStat.getInstance().getAvgMemLimitBytes(warehouseId),
+                numWorkers,
+                avgCores,
+                avgMemLimitBytes,
                 Config.query_queue_v2_mem_bytes_per_slot,
                 Config.query_queue_v2_num_rows_per_slot,
                 Config.query_queue_v2_cpu_costs_per_slot,
                 estimatorPolicy);
 
         return new QueryQueueOptions(true, v2, policy);
+    }
+
+    private static List<ComputeNode> resolveAliveCNGroupNodes(long warehouseId, long workerGroupId) {
+        if (workerGroupId < 0 || !RunMode.isSharedDataMode()) {
+            return Collections.emptyList();
+        }
+        try {
+            WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+            if (warehouseManager == null) {
+                return Collections.emptyList();
+            }
+            ComputeResourceProvider provider = warehouseManager.getComputeResourceProvider();
+            if (provider == null) {
+                return Collections.emptyList();
+            }
+            List<ComputeNode> nodes = provider.getAliveComputeNodes(
+                    provider.ofComputeResource(warehouseId, workerGroupId));
+            if (nodes == null || nodes.isEmpty()) {
+                return Collections.emptyList();
+            }
+            return nodes.stream().filter(Objects::nonNull).collect(Collectors.toList());
+        } catch (Exception e) {
+            LOG.debug("Failed to resolve alive compute nodes for warehouse {} workerGroup {}, " +
+                    "falling back to BackendResourceStat", warehouseId, workerGroupId, e);
+            return Collections.emptyList();
+        }
     }
 
     @VisibleForTesting
