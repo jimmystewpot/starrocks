@@ -72,6 +72,9 @@ public class QueryQueueManager {
         try {
             LogicalSlot slotRequirement = createSlot(context, coord);
             coord.setSlot(slotRequirement);
+            if (coord.isSlotReleased()) {
+                throw new StarRocksException("Cancelled");
+            }
 
             // register listeners
             if (jobSpec.isQueryType())  {

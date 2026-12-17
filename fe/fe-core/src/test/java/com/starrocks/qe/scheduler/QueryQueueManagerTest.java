@@ -38,6 +38,7 @@ import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
 import com.starrocks.qe.scheduler.slot.SlotManager;
+import com.starrocks.qe.scheduler.slot.SlotProvider;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.sql.ast.ShowRunningQueriesStmt;
@@ -93,7 +94,9 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class QueryQueueManagerTest extends SchedulerTestBase {
@@ -2282,5 +2285,51 @@ public class QueryQueueManagerTest extends SchedulerTestBase {
         manager.maybeWait(connectContext, retry);
         Assertions.assertEquals(LogicalSlot.State.ALLOCATED, retry.getSlot().getState());
         retry.onReleaseSlots();
+    }
+
+    @Test
+    public void testOnReleaseSlotsBeforeSetSlotCancelsImmediately() throws Exception {
+        GlobalVariable.setEnableQueryQueueSelect(true);
+        DefaultCoordinator coord = getSchedulerWithQueryId("select count(1) from lineitem");
+        SlotProvider mockProvider = mock(SlotProvider.class);
+        new MockUp<com.starrocks.qe.scheduler.dag.JobSpec>() {
+            @Mock
+            public SlotProvider getSlotProvider() {
+                return mockProvider;
+            }
+        };
+
+        LogicalSlot slot = new LogicalSlot(UUIDUtil.genTUniqueId(), "fe",
+                connectContext.getCurrentWarehouseId(), LogicalSlot.ABSENT_GROUP_ID, 1, 0, 0, 0, 0, 0);
+
+        // Simulate QeProcessorImpl.unregisterQuery -> onReleaseSlots() arriving before setSlot().
+        coord.onReleaseSlots();
+        coord.setSlot(slot);
+
+        verify(mockProvider).cancelSlotRequirement(slot);
+        verify(mockProvider).releaseSlot(slot);
+    }
+
+    @Test
+    public void testMaybeWaitAfterOnReleaseSlotsFailsFastWithoutLeakingSlot() throws Exception {
+        GlobalVariable.setEnableQueryQueueSelect(true);
+        GlobalVariable.setQueryQueueConcurrencyLimit(1);
+        GlobalVariable.setQueryQueuePendingTimeoutSecond(2);
+
+        // Occupy the single concurrency slot so a real requireSlot() would block.
+        DefaultCoordinator running = runNoPendingQuery();
+        try {
+            DefaultCoordinator abortedCoord = getSchedulerWithQueryId("select count(1) from lineitem");
+            abortedCoord.onReleaseSlots();
+
+            assertThatThrownBy(() -> manager.maybeWait(connectContext, abortedCoord))
+                    .isInstanceOf(StarRocksException.class)
+                    .hasMessageContaining("Cancelled");
+
+            // Only the running query's slot should exist in SlotManager; no leaked pending slot.
+            assertThat(GlobalStateMgr.getCurrentState().getSlotManager().getSlots()).hasSize(1);
+        } finally {
+            running.onFinished();
+        }
     }
 }

@@ -208,6 +208,7 @@ public class DefaultCoordinator extends Coordinator {
     private volatile LogicalSlot slot = null;
     // Guarded by this. Each coordinator owns one reference, including a child borrowing parent admission.
     private SharedQueryQueueSlot sharedQueueSlot;
+    private boolean slotReleased = false;
 
     private ShortCircuitExecutor shortCircuitExecutor = null;
     private boolean isShortCircuit = false;
@@ -359,9 +360,24 @@ public class DefaultCoordinator extends Coordinator {
         return slot;
     }
 
-    public synchronized void setSlot(LogicalSlot slot) {
-        this.slot = slot;
-        this.sharedQueueSlot = new SharedQueryQueueSlot(slot, jobSpec.getSlotProvider());
+    public void setSlot(LogicalSlot slot) {
+        SharedQueryQueueSlot toRelease = null;
+        synchronized (this) {
+            this.slot = slot;
+            SharedQueryQueueSlot newSlot = new SharedQueryQueueSlot(slot, jobSpec.getSlotProvider());
+            if (slotReleased) {
+                toRelease = newSlot;
+            } else {
+                this.sharedQueueSlot = newSlot;
+            }
+        }
+        if (toRelease != null) {
+            toRelease.release();
+        }
+    }
+
+    public synchronized boolean isSlotReleased() {
+        return slotReleased;
     }
 
     public synchronized void markSlotAdmitted() {
@@ -617,6 +633,7 @@ public class DefaultCoordinator extends Coordinator {
     public void onReleaseSlots() {
         SharedQueryQueueSlot owned;
         synchronized (this) {
+            slotReleased = true;
             owned = sharedQueueSlot;
             sharedQueueSlot = null;
         }
