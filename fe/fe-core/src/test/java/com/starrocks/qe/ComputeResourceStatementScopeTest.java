@@ -708,4 +708,88 @@ public class ComputeResourceStatementScopeTest {
         assertNotNull(fallbackSummary);
         assertEquals(TEST_WH_NAME, fallbackSummary.getInfoString(ProfileManager.WAREHOUSE_CNGROUP));
     }
+
+    @Test
+    public void testExecuteResetsStaleStatisticsJobWhilePreservingStatisticsContext() throws Exception {
+        mockSharedDataMode(true);
+        RecordingWarehouseManager whMgr = new RecordingWarehouseManager();
+        whMgr.setMultipleCNGroups(true);
+        mockWarehouseManager(whMgr);
+
+        ExecPlan mockPlan = Mockito.mock(ExecPlan.class);
+        Mockito.when(mockPlan.getFragments()).thenReturn(new ArrayList<>());
+        Mockito.when(mockPlan.getScanNodes()).thenReturn(new ArrayList<>());
+        Mockito.when(mockPlan.getDescTbl()).thenReturn(new DescriptorTable());
+        Mockito.when(mockPlan.getColNames()).thenReturn(new ArrayList<>());
+        Mockito.when(mockPlan.getOutputExprs()).thenReturn(new ArrayList<>());
+
+        DefaultCoordinator mockCoord = Mockito.mock(DefaultCoordinator.class);
+        RowBatch eosBatch = new RowBatch();
+        eosBatch.setEos(true);
+        Mockito.when(mockCoord.getNext()).thenReturn(eosBatch);
+        Mockito.when(mockCoord.getExecStatus()).thenReturn(Status.OK);
+
+        AtomicBoolean isStatsJobDuringPlan = new AtomicBoolean(true);
+        new MockUp<StatementPlanner>() {
+            @Mock
+            public ExecPlan plan(StatementBase stmt, ConnectContext session) {
+                isStatsJobDuringPlan.set(session.isStatisticsJob());
+                session.getCurrentComputeResource().getWorkerGroupId();
+                return mockPlan;
+            }
+        };
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createQueryScheduler(ConnectContext context,
+                                                           List<PlanFragment> fragments,
+                                                           List<ScanNode> scanNodes,
+                                                           TDescriptorTable descTable,
+                                                           ExecPlan execPlan) {
+                return mockCoord;
+            }
+        };
+
+        // Case 1: Stale isStatisticsJob=true left on a pooled user connection by an earlier _statistics_.* query
+        // must be reset at the top of execute() before planning and compute-resource acquisition.
+        ConnectContext userCtx = createContext(whMgr);
+        userCtx.getSessionVariable().setEnableConstantExecuteInFE(false);
+        Deencapsulation.setField(userCtx.getSessionVariable(), "enableExecutionOnly", true);
+        userCtx.setStatisticsJob(true);
+        assertTrue(userCtx.isStatisticsJob());
+
+        StmtExecutor userExec = new StmtExecutor(userCtx, newQueryStmt());
+        userExec.setProxy();
+        userCtx.setExecutor(userExec);
+        userExec.execute();
+
+        assertFalse(userCtx.getState().isError(), "SELECT should succeed: " + userCtx.getState().getErrorMessage());
+        assertFalse(isStatsJobDuringPlan.get(),
+                "Stale isStatisticsJob must be reset before StatementPlanner.plan()");
+        assertFalse(userCtx.isStatisticsJob());
+        assertEquals(1, whMgr.getAcquireContexts().size());
+        assertEquals(CRAcquireContext.Intent.READ_QUERY, whMgr.getAcquireContexts().get(0).getIntent());
+
+        // Case 2: isStatisticsContext=true (and isStatisticsConnection=true) must NOT be cleared by execute().
+        ConnectContext statsCtx = createContext(whMgr);
+        statsCtx.getSessionVariable().setEnableConstantExecuteInFE(false);
+        Deencapsulation.setField(statsCtx.getSessionVariable(), "enableExecutionOnly", true);
+        statsCtx.setStatisticsContext(true);
+        statsCtx.setStatisticsJob(true);
+        statsCtx.setStatisticsConnection(true);
+
+        isStatsJobDuringPlan.set(false);
+        StmtExecutor statsExec = new StmtExecutor(statsCtx, newQueryStmt());
+        statsExec.setProxy();
+        statsCtx.setExecutor(statsExec);
+        statsExec.execute();
+
+        assertFalse(statsCtx.getState().isError(), "Stats SELECT should succeed: " + statsCtx.getState().getErrorMessage());
+        assertTrue(isStatsJobDuringPlan.get(),
+                "isStatisticsContext must keep isStatisticsJob() == true during planning");
+        assertTrue(statsCtx.isStatisticsJob());
+        assertTrue((Boolean) Deencapsulation.getField(statsCtx, "isStatisticsContext"));
+        assertTrue(statsCtx.isStatisticsConnection());
+        assertEquals(2, whMgr.getAcquireContexts().size());
+        assertEquals(CRAcquireContext.Intent.DEFAULT, whMgr.getAcquireContexts().get(1).getIntent());
+    }
 }

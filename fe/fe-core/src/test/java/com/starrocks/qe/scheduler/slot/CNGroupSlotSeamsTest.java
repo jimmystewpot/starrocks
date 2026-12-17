@@ -37,6 +37,8 @@ import com.starrocks.warehouse.DefaultWarehouse;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import com.starrocks.warehouse.cngroup.ComputeResourceProvider;
+import com.starrocks.warehouse.cngroup.LazyComputeResource;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
@@ -57,6 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -108,6 +111,10 @@ public class CNGroupSlotSeamsTest {
     }
 
     private static ComputeResource stubComputeResource(long warehouseId, long workerGroupId) {
+        return stubComputeResource(warehouseId, workerGroupId, false);
+    }
+
+    private static ComputeResource stubComputeResource(long warehouseId, long workerGroupId, boolean statementScoped) {
         return new ComputeResource() {
             @Override
             public long getWarehouseId() {
@@ -117,6 +124,11 @@ public class CNGroupSlotSeamsTest {
             @Override
             public long getWorkerGroupId() {
                 return workerGroupId;
+            }
+
+            @Override
+            public boolean isStatementScoped() {
+                return statementScoped;
             }
         };
     }
@@ -484,6 +496,11 @@ public class CNGroupSlotSeamsTest {
             public ComputeResourceProvider getComputeResourceProvider() {
                 return provider;
             }
+
+            @Mock
+            public boolean hasMultipleCNGroups(long warehouseId) {
+                return warehouseId == WH_ID;
+            }
         };
 
         // Per-CNGroup sizing: 2 workers, 32 total slots (not 6 workers / 96 slots).
@@ -528,6 +545,12 @@ public class CNGroupSlotSeamsTest {
         Config.enable_query_queue_v2 = false;
         GlobalVariable.setQueryQueuePendingTimeoutSecond(60);
 
+        new MockUp<RunMode>() {
+            @Mock
+            public static boolean isSharedDataMode() {
+                return true;
+            }
+        };
         Warehouse testWarehouse = new DefaultWarehouse(WH_ID, "wh_test");
         Map<ConnectContext, AtomicInteger> releaseCounts = new HashMap<>();
         new MockUp<WarehouseManager>() {
@@ -544,6 +567,11 @@ public class CNGroupSlotSeamsTest {
             @Mock
             public Warehouse getWarehouseAllowNull(String warehouseName) {
                 return "wh_test".equals(warehouseName) ? testWarehouse : null;
+            }
+
+            @Mock
+            public boolean hasMultipleCNGroups(long warehouseId) {
+                return warehouseId == WH_ID;
             }
 
             @Mock
@@ -667,8 +695,303 @@ public class CNGroupSlotSeamsTest {
             ArgumentCaptor<LogicalSlot> slotCaptor = ArgumentCaptor.forClass(LogicalSlot.class);
             verify(coord).setSlot(slotCaptor.capture());
             assertThat(slotCaptor.getValue().getWorkerGroupId()).isEqualTo(LogicalSlot.ABSENT_WORKER_GROUP_ID);
+            assertThat(slotCaptor.getValue().toThrift().isSetWorker_group_id()).isFalse();
             assertThat(releaseCounts.getOrDefault(ctx, new AtomicInteger()).get()).isEqualTo(1);
         }
+    }
+
+    @Test
+    public void testSharedNothingModeNeutralityLeavesWorkerGroupAbsent() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        Config.query_queue_v2_concurrency_level = 4;
+        Config.query_queue_v2_schedule_strategy = QueryQueueOptions.SchedulePolicy.SWRR.name();
+        GlobalVariable.setQueryQueuePendingTimeoutSecond(60);
+
+        for (long nodeId = 1; nodeId <= 4; nodeId++) {
+            BackendResourceStat.getInstance().setNumCoresOfBe(WH_ID, nodeId, 8);
+            BackendResourceStat.getInstance().setMemLimitBytesOfBe(WH_ID, nodeId, 32 * GB);
+        }
+
+        ComputeResourceProvider provider = mock(ComputeResourceProvider.class);
+        new MockUp<RunMode>() {
+            @Mock
+            public static boolean isSharedDataMode() {
+                return false;
+            }
+
+            @Mock
+            public static boolean isSharedNothingMode() {
+                return true;
+            }
+        };
+        Warehouse testWarehouse = new DefaultWarehouse(WH_ID, "wh_test");
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(long warehouseId) {
+                return warehouseId == WH_ID ? testWarehouse : new DefaultWarehouse(warehouseId, "wh_" + warehouseId);
+            }
+
+            @Mock
+            public Warehouse getWarehouse(String warehouseName) {
+                return "wh_test".equals(warehouseName) ? testWarehouse : new DefaultWarehouse(0L, warehouseName);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(String warehouseName) {
+                return "wh_test".equals(warehouseName) ? testWarehouse : null;
+            }
+
+            @Mock
+            public ComputeResourceProvider getComputeResourceProvider() {
+                return provider;
+            }
+
+            @Mock
+            public boolean hasMultipleCNGroups(long warehouseId) {
+                return true;
+            }
+        };
+        Frontend fe = new Frontend(0, com.starrocks.ha.FrontendNodeType.LEADER, "fe1", "127.0.0.1", 9010);
+        new MockUp<NodeMgr>() {
+            @Mock
+            public Pair<String, Integer> getSelfIpAndRpcPort() {
+                return Pair.create("127.0.0.1", 9020);
+            }
+
+            @Mock
+            public Frontend getFeByHost(String host) {
+                return fe;
+            }
+        };
+
+        // Stock WarehouseComputeResource (workerGroupId == 0L) in shared-nothing mode must NOT set workerGroupId.
+        ConnectContext ctx = new ConnectContext();
+        ctx.setStartTime();
+        ctx.setCurrentWarehouseId(WH_ID);
+
+        LocalSlotProvider localProvider = mock(LocalSlotProvider.class);
+        DefaultCoordinator coord = mockCoordinator(localProvider, WarehouseComputeResource.of(WH_ID));
+
+        QueryQueueManager.getInstance().maybeWait(ctx, coord);
+
+        ArgumentCaptor<LogicalSlot> slotCaptor = ArgumentCaptor.forClass(LogicalSlot.class);
+        verify(coord).setSlot(slotCaptor.capture());
+        assertThat(slotCaptor.getValue().getWorkerGroupId()).isEqualTo(LogicalSlot.ABSENT_WORKER_GROUP_ID);
+        assertThat(slotCaptor.getValue().toThrift().isSetWorker_group_id()).isFalse();
+
+        // Also verify uninitialized LazyComputeResource is never materialized in shared-nothing mode.
+        AtomicInteger supplierCalls = new AtomicInteger(0);
+        LazyComputeResource uninitLazy = LazyComputeResource.of(WH_ID, () -> {
+            supplierCalls.incrementAndGet();
+            return WarehouseComputeResource.of(WH_ID);
+        });
+        DefaultCoordinator lazyCoord = mockCoordinator(localProvider, uninitLazy);
+
+        QueryQueueOptions opts = QueryQueueOptions.createFromEnvAndQuery(lazyCoord);
+        assertThat(opts.isEnableQueryQueueV2()).isTrue();
+        assertThat(opts.v2().getNumWorkers()).isEqualTo(4);
+        assertThat(opts.v2().getTotalSlots()).isEqualTo(32);
+
+        QueryQueueManager.getInstance().maybeWait(ctx, lazyCoord);
+        ArgumentCaptor<LogicalSlot> lazySlotCaptor = ArgumentCaptor.forClass(LogicalSlot.class);
+        verify(lazyCoord).setSlot(lazySlotCaptor.capture());
+        assertThat(lazySlotCaptor.getValue().getWorkerGroupId()).isEqualTo(LogicalSlot.ABSENT_WORKER_GROUP_ID);
+        assertThat(lazySlotCaptor.getValue().toThrift().isSetWorker_group_id()).isFalse();
+        assertThat(uninitLazy.isInitialized()).isFalse();
+        assertThat(supplierCalls.get()).isZero();
+        verify(provider, never()).getAliveComputeNodes(any());
+    }
+
+    @Test
+    public void testSharedDataSingleCNGroupNeutralityAndNoEagerMaterialization() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        Config.query_queue_v2_concurrency_level = 4;
+        Config.query_queue_v2_schedule_strategy = QueryQueueOptions.SchedulePolicy.SWRR.name();
+        GlobalVariable.setQueryQueuePendingTimeoutSecond(60);
+
+        // BackendResourceStat reports 6 workers of 16 cores (96 total slots).
+        for (long nodeId = 1; nodeId <= 6; nodeId++) {
+            BackendResourceStat.getInstance().setNumCoresOfBe(WH_ID, nodeId, 16);
+            BackendResourceStat.getInstance().setMemLimitBytesOfBe(WH_ID, nodeId, 64 * GB);
+        }
+
+        // Provider would return a different count (1 worker) if mistakenly queried for workerGroupId 0.
+        List<ComputeNode> singleProviderNode = List.of(reportedNode(201L, 4, 1 * GB, 16 * GB));
+        ComputeResourceProvider provider = mock(ComputeResourceProvider.class);
+        when(provider.ofComputeResource(WH_ID, 0L)).thenReturn(WarehouseComputeResource.of(WH_ID));
+        when(provider.getAliveComputeNodes(any())).thenReturn(singleProviderNode);
+
+        new MockUp<RunMode>() {
+            @Mock
+            public static boolean isSharedDataMode() {
+                return true;
+            }
+        };
+        Warehouse testWarehouse = new DefaultWarehouse(WH_ID, "wh_test");
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(long warehouseId) {
+                return warehouseId == WH_ID ? testWarehouse : new DefaultWarehouse(warehouseId, "wh_" + warehouseId);
+            }
+
+            @Mock
+            public Warehouse getWarehouse(String warehouseName) {
+                return "wh_test".equals(warehouseName) ? testWarehouse : new DefaultWarehouse(0L, warehouseName);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(String warehouseName) {
+                return "wh_test".equals(warehouseName) ? testWarehouse : null;
+            }
+
+            @Mock
+            public ComputeResourceProvider getComputeResourceProvider() {
+                return provider;
+            }
+
+            @Mock
+            public boolean hasMultipleCNGroups(long warehouseId) {
+                return false;
+            }
+        };
+        Frontend fe = new Frontend(0, com.starrocks.ha.FrontendNodeType.LEADER, "fe1", "127.0.0.1", 9010);
+        new MockUp<NodeMgr>() {
+            @Mock
+            public Pair<String, Integer> getSelfIpAndRpcPort() {
+                return Pair.create("127.0.0.1", 9020);
+            }
+
+            @Mock
+            public Frontend getFeByHost(String host) {
+                return fe;
+            }
+        };
+
+        // Uninitialized non-statement-scoped LazyComputeResource on single-CNGroup warehouse:
+        // must never materialize, must use BackendResourceStat, and must leave workerGroupId absent.
+        AtomicInteger supplierCalls = new AtomicInteger(0);
+        LazyComputeResource uninitLazy = LazyComputeResource.of(WH_ID, () -> {
+            supplierCalls.incrementAndGet();
+            return WarehouseComputeResource.of(WH_ID);
+        });
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.setStartTime();
+        ctx.setCurrentWarehouseId(WH_ID);
+
+        LocalSlotProvider localProvider = mock(LocalSlotProvider.class);
+        DefaultCoordinator coord = mockCoordinator(localProvider, uninitLazy);
+
+        QueryQueueOptions opts = QueryQueueOptions.createFromEnvAndQuery(coord);
+        assertThat(opts.isEnableQueryQueueV2()).isTrue();
+        assertThat(opts.v2().getNumWorkers()).isEqualTo(6);
+        assertThat(opts.v2().getTotalSlots()).isEqualTo(96);
+
+        QueryQueueManager.getInstance().maybeWait(ctx, coord);
+
+        ArgumentCaptor<LogicalSlot> slotCaptor = ArgumentCaptor.forClass(LogicalSlot.class);
+        verify(coord).setSlot(slotCaptor.capture());
+        assertThat(slotCaptor.getValue().getWorkerGroupId()).isEqualTo(LogicalSlot.ABSENT_WORKER_GROUP_ID);
+        assertThat(slotCaptor.getValue().toThrift().isSetWorker_group_id()).isFalse();
+        assertThat(uninitLazy.isInitialized()).isFalse();
+        assertThat(supplierCalls.get()).isZero();
+        verify(provider, never()).getAliveComputeNodes(any());
+    }
+
+    @Test
+    public void testStatementScopedResourcePreservesWorkerGroupWhenHasMultipleCNGroupsIsFalse() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        Config.query_queue_v2_concurrency_level = 4;
+        Config.query_queue_v2_schedule_strategy = QueryQueueOptions.SchedulePolicy.SWRR.name();
+        GlobalVariable.setQueryQueuePendingTimeoutSecond(60);
+
+        // BackendResourceStat reports 6 workers of 16 cores (96 slots).
+        for (long nodeId = 1; nodeId <= 6; nodeId++) {
+            BackendResourceStat.getInstance().setNumCoresOfBe(WH_ID, nodeId, 16);
+            BackendResourceStat.getInstance().setMemLimitBytesOfBe(WH_ID, nodeId, 64 * GB);
+        }
+
+        // Target burst CNGroup has 2 workers of 16 cores (32 slots).
+        List<ComputeNode> burstNodes = List.of(
+                reportedNode(301L, 16, 10 * GB, 64 * GB),
+                reportedNode(302L, 16, 10 * GB, 64 * GB));
+        ComputeResource burstResolved = stubComputeResource(WH_ID, WG_BURST, true);
+        ComputeResourceProvider provider = mock(ComputeResourceProvider.class);
+        when(provider.ofComputeResource(WH_ID, WG_BURST)).thenReturn(burstResolved);
+        when(provider.getAliveComputeNodes(burstResolved)).thenReturn(burstNodes);
+
+        new MockUp<RunMode>() {
+            @Mock
+            public static boolean isSharedDataMode() {
+                return true;
+            }
+        };
+        Warehouse testWarehouse = new DefaultWarehouse(WH_ID, "wh_test");
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(long warehouseId) {
+                return warehouseId == WH_ID ? testWarehouse : new DefaultWarehouse(warehouseId, "wh_" + warehouseId);
+            }
+
+            @Mock
+            public Warehouse getWarehouse(String warehouseName) {
+                return "wh_test".equals(warehouseName) ? testWarehouse : new DefaultWarehouse(0L, warehouseName);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(String warehouseName) {
+                return "wh_test".equals(warehouseName) ? testWarehouse : null;
+            }
+
+            @Mock
+            public ComputeResourceProvider getComputeResourceProvider() {
+                return provider;
+            }
+
+            @Mock
+            public boolean hasMultipleCNGroups(long warehouseId) {
+                // Simulates DROP CNGROUP FORCE race: warehouse transitioned back to single CNGroup
+                // while an in-flight statement still holds its statement-scoped ComputeResource.
+                return false;
+            }
+        };
+        Frontend fe = new Frontend(0, com.starrocks.ha.FrontendNodeType.LEADER, "fe1", "127.0.0.1", 9010);
+        new MockUp<NodeMgr>() {
+            @Mock
+            public Pair<String, Integer> getSelfIpAndRpcPort() {
+                return Pair.create("127.0.0.1", 9020);
+            }
+
+            @Mock
+            public Frontend getFeByHost(String host) {
+                return fe;
+            }
+        };
+
+        // Initialized statement-scoped LazyComputeResource must still preserve WG_BURST.
+        LazyComputeResource initializedScoped = LazyComputeResource.of(WH_ID, () -> burstResolved);
+        assertThat(initializedScoped.getWorkerGroupId()).isEqualTo(WG_BURST);
+        assertThat(initializedScoped.isStatementScoped()).isTrue();
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.setStartTime();
+        ctx.setCurrentWarehouseId(WH_ID);
+
+        LocalSlotProvider localProvider = mock(LocalSlotProvider.class);
+        DefaultCoordinator coord = mockCoordinator(localProvider, initializedScoped);
+
+        QueryQueueOptions opts = QueryQueueOptions.createFromEnvAndQuery(coord);
+        assertThat(opts.isEnableQueryQueueV2()).isTrue();
+        assertThat(opts.v2().getNumWorkers()).isEqualTo(2);
+        assertThat(opts.v2().getTotalSlots()).isEqualTo(32);
+
+        QueryQueueManager.getInstance().maybeWait(ctx, coord);
+
+        ArgumentCaptor<LogicalSlot> slotCaptor = ArgumentCaptor.forClass(LogicalSlot.class);
+        verify(coord).setSlot(slotCaptor.capture());
+        assertThat(slotCaptor.getValue().getWorkerGroupId()).isEqualTo(WG_BURST);
+        assertThat(slotCaptor.getValue().toThrift().isSetWorker_group_id()).isTrue();
+        assertThat(slotCaptor.getValue().toThrift().getWorker_group_id()).isEqualTo(WG_BURST);
     }
 
     private static DefaultCoordinator mockCoordinator(SlotProvider slotProvider, ComputeResource computeResource) {

@@ -23,6 +23,7 @@ import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.BackendResourceStat;
 import com.starrocks.system.ComputeNode;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import com.starrocks.warehouse.cngroup.ComputeResourceProvider;
 import org.apache.commons.lang3.EnumUtils;
 import org.apache.logging.log4j.LogManager;
@@ -44,10 +45,24 @@ public class QueryQueueOptions {
         if (!coord.getJobSpec().isEnableQueue() || !coord.getJobSpec().isNeedQueued()) {
             return new QueryQueueOptions(false, V2.DEFAULT);
         }
-        long workerGroupId = (coord.getJobSpec() != null && coord.getJobSpec().getComputeResource() != null)
-                ? coord.getJobSpec().getComputeResource().getWorkerGroupId()
-                : LogicalSlot.ABSENT_WORKER_GROUP_ID;
-        return createFromEnv(coord.getCurrentWarehouseId(), workerGroupId);
+        long warehouseId = coord.getCurrentWarehouseId();
+        long workerGroupId = resolveSlotWorkerGroupId(warehouseId, coord.getJobSpec().getComputeResource());
+        return createFromEnv(warehouseId, workerGroupId);
+    }
+
+    public static long resolveSlotWorkerGroupId(long warehouseId, ComputeResource cr) {
+        if (!RunMode.isSharedDataMode() || cr == null) {
+            return LogicalSlot.ABSENT_WORKER_GROUP_ID;
+        }
+        if (cr.isStatementScoped()) {
+            return cr.getWorkerGroupId();
+        }
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        WarehouseManager warehouseMgr = globalStateMgr != null ? globalStateMgr.getWarehouseMgr() : null;
+        if (warehouseMgr != null && warehouseMgr.hasMultipleCNGroups(warehouseId)) {
+            return cr.getWorkerGroupId();
+        }
+        return LogicalSlot.ABSENT_WORKER_GROUP_ID;
     }
 
     public static QueryQueueOptions createFromEnv(long warehouseId) {
