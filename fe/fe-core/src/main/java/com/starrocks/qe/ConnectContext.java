@@ -102,6 +102,7 @@ import com.starrocks.thrift.TPipelineProfileLevel;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
 import com.starrocks.warehouse.Warehouse;
+import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import com.starrocks.warehouse.cngroup.LazyComputeResource;
 import org.apache.commons.collections4.MapUtils;
@@ -191,7 +192,7 @@ public class ConnectContext {
     protected Map<String, UserVariable> userVariables;
     protected Map<String, UserVariable> userVariablesCopyInWrite;
     // Executor
-    protected StmtExecutor executor;
+    protected volatile StmtExecutor executor;
     // Command this connection is processing.
     protected MysqlCommand command;
     // last command start time
@@ -1265,6 +1266,30 @@ public class ConnectContext {
     }
 
     /**
+     * Prepare the compute resource at the start of a statement.
+     * Statement-scoped resources are always cleared before the next statement executes.
+     * Stock resources on a multi-CNGroup warehouse are cleared before a user read query
+     * so pooled connections do not stay pinned to the primary CNGroup.
+     * Raw (non-LazyComputeResource) and uninitialized lazy resources are never touched.
+     */
+    public void prepareComputeResourceForStatement(boolean isReadQuery) {
+        if (!RunMode.isSharedDataMode()) {
+            return;
+        }
+        if (!(this.computeResource instanceof LazyComputeResource lcr) || !lcr.isInitialized()) {
+            return;
+        }
+        if (lcr.isStatementScoped()) {
+            this.resetComputeResource();
+        } else if (isReadQuery
+                && globalStateMgr != null
+                && globalStateMgr.getWarehouseMgr() != null
+                && globalStateMgr.getWarehouseMgr().hasMultipleCNGroups(lcr.getWarehouseId())) {
+            this.resetComputeResource();
+        }
+    }
+
+    /**
      * Acquire a compute resource from warehouse manager.
      */
     private synchronized void acquireComputeResource() {
@@ -1272,8 +1297,19 @@ public class ConnectContext {
         // try to acquire cn group id once the warehouse is set
         final long warehouseId = this.getCurrentWarehouseId();
         final WarehouseManager warehouseManager = globalStateMgr.getWarehouseMgr();
-        this.computeResource = LazyComputeResource.of(warehouseId, () ->
-                warehouseManager.acquireComputeResource(warehouseId, this.computeResource));
+        this.computeResource = LazyComputeResource.of(warehouseId, () -> {
+            StmtExecutor currentExecutor = this.executor;
+            boolean isUserReadQuery = currentExecutor != null
+                    && !currentExecutor.isInternalStmt()
+                    && !isStatisticsJob()
+                    && !isStatisticsConnection()
+                    && !isMetadataContext()
+                    && currentExecutor.getParsedStmt() instanceof QueryStatement;
+            CRAcquireContext.Intent intent = isUserReadQuery
+                    ? CRAcquireContext.Intent.READ_QUERY
+                    : CRAcquireContext.Intent.DEFAULT;
+            return warehouseManager.acquireComputeResource(warehouseId, this.computeResource, intent, this);
+        });
     }
 
     /**
