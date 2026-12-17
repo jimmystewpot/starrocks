@@ -32,15 +32,21 @@ import com.starrocks.qe.ShowResultSetMetaData;
 import com.starrocks.qe.VariableMgr;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.qe.scheduler.slot.BaseSlotTracker;
+import com.starrocks.qe.scheduler.slot.LogicalSlot;
+import com.starrocks.qe.scheduler.slot.ResourceUsageMonitor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
-import com.starrocks.sql.ast.warehouse.ShowClustersStmt;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.warehouse.ShowNodesStmt;
 import com.starrocks.sql.ast.warehouse.ShowWarehousesStmt;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TCNGroupLoadInfo;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.warehouse.Warehouse;
+import com.starrocks.warehouse.cngroup.ComputeResourceProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -64,15 +70,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class ManagedWarehouseTest {
     private boolean prevEnableMultiWarehouse;
+    private long prevDrainQuietSec;
 
     @BeforeEach
     public void setUp() {
         prevEnableMultiWarehouse = Config.enable_multi_warehouse;
+        prevDrainQuietSec = Config.warehouse_cngroup_drain_quiet_sec;
     }
 
     @AfterEach
     public void tearDown() {
         Config.enable_multi_warehouse = prevEnableMultiWarehouse;
+        Config.warehouse_cngroup_drain_quiet_sec = prevDrainQuietSec;
     }
 
     @Test
@@ -336,12 +345,11 @@ public class ManagedWarehouseTest {
             assertThat(row2.get(4)).isEqualTo("-1");
             assertThat(row2.get(13)).isEqualTo("false");
 
-            ShowResultSetMetaData clustersMeta = new ShowResultMetaFactory()
-                    .getMetadata(new ShowClustersStmt("wh_analytics", NodePosition.ZERO));
             ProcResult procResult = wh.fetchResult();
-            assertThat(procResult.getColumnNames()).hasSize(clustersMeta.getColumnCount());
+            assertThat(procResult.getColumnNames()).contains(
+                    "CNGroupId", "CNGroupName", "WorkerGroupId", "Enabled", "CoreMismatch");
             assertThat(procResult.getRows()).hasSize(1);
-            assertThat(procResult.getRows().get(0)).hasSize(8);
+            assertThat(procResult.getRows().get(0)).hasSize(procResult.getColumnNames().size());
             assertThat(procResult.getRows().get(0).get(1)).isEqualTo(CNGroupMeta.DEFAULT_CNGROUP_NAME);
         }
     }
@@ -406,13 +414,13 @@ public class ManagedWarehouseTest {
 
         assertThatThrownBy(() -> wh.addNodeToCNGroup(node, "custom_cngroup"))
                 .isInstanceOf(DdlException.class)
-                .hasMessageContaining("CNGroup feature not implemented");
+                .hasMessageContaining("custom_cngroup");
 
         wh.validateRemoveNodeFromCNGroup(node, "");
         wh.validateRemoveNodeFromCNGroup(node, null);
         assertThatThrownBy(() -> wh.validateRemoveNodeFromCNGroup(node, "custom_cngroup"))
                 .isInstanceOf(DdlException.class)
-                .hasMessageContaining("CNGroup feature not implemented");
+                .hasMessageContaining("custom_cngroup");
 
         assertThatThrownBy(() -> wh.createCNGroup(null))
                 .isInstanceOf(DdlException.class)
@@ -429,5 +437,370 @@ public class ManagedWarehouseTest {
         assertThatThrownBy(() -> wh.alterCNGroup(null))
                 .isInstanceOf(DdlException.class)
                 .hasMessageContaining("CNGroup feature not implemented");
+    }
+
+    @Test
+    public void testMultiCNGroupOrderingPrimaryFirstAndImmutableTransitions() throws DdlException {
+        long t0 = 1_700_000_000_000L;
+        ManagedWarehouse wh = ManagedWarehouse.create(
+                70L, "wh_multi", "multi", 10L, 7001L, Map.of("size", "x2"), t0);
+        assertThat(wh.hasMultipleCNGroups()).isFalse();
+        assertThat(wh.getCNGroupByName(CNGroupMeta.DEFAULT_CNGROUP_NAME)).isNotNull();
+        assertThat(wh.getCNGroupByWorkerGroupId(7001L)).isNotNull();
+
+        // Add burst group with priority=1 (higher priority / lower number than primary's default 100)
+        CNGroupMeta burstLowPrio = new CNGroupMeta(
+                20L, "cg_burst_high", 7002L, true, t0 + 2000L,
+                t0 + 2000L, 0L, "high prio", Map.of(WarehousePropertyValidator.PROP_PRIORITY, "1"));
+        // Two groups with identical priority=50, different createTime
+        CNGroupMeta burstMidLate = new CNGroupMeta(
+                21L, "cg_mid_late", 7003L, true, t0 + 3000L,
+                t0 + 3000L, 0L, "", Map.of(WarehousePropertyValidator.PROP_PRIORITY, "50"));
+        CNGroupMeta burstMidEarlyHigherId = new CNGroupMeta(
+                25L, "cg_mid_early_b", 7004L, true, t0 + 1000L,
+                t0 + 1000L, 0L, "", Map.of(WarehousePropertyValidator.PROP_PRIORITY, "50"));
+        CNGroupMeta burstMidEarlyLowerId = new CNGroupMeta(
+                22L, "cg_mid_early_a", 7005L, true, t0 + 1000L,
+                t0 + 1000L, 0L, "", Map.of(WarehousePropertyValidator.PROP_PRIORITY, "50"));
+
+        wh = wh.withAddedCNGroup(burstMidLate, t0 + 3000L)
+                .withAddedCNGroup(burstLowPrio, t0 + 4000L)
+                .withAddedCNGroup(burstMidEarlyHigherId, t0 + 5000L)
+                .withAddedCNGroup(burstMidEarlyLowerId, t0 + 6000L);
+
+        assertThat(wh.hasMultipleCNGroups()).isTrue();
+        assertThat(wh.getOrderedCNGroups())
+                .extracting(CNGroupMeta::getName)
+                .containsExactly(
+                        CNGroupMeta.DEFAULT_CNGROUP_NAME,
+                        "cg_burst_high",
+                        "cg_mid_early_a",
+                        "cg_mid_early_b",
+                        "cg_mid_late");
+        // Primary ALWAYS at index 0
+        assertThat(wh.getWorkerGroupIds()).containsExactly(7001L, 7002L, 7005L, 7004L, 7003L);
+        assertThat(wh.getAnyWorkerGroupId()).isEqualTo(7001L);
+
+        // Add node to named secondary CNGroup
+        ComputeNode burstNode = new ComputeNode(501L, "10.0.1.1", 9050);
+        wh.addNodeToCNGroup(burstNode, "cg_burst_high");
+        assertThat(burstNode.getWarehouseId()).isEqualTo(70L);
+        assertThat(burstNode.getWorkerGroupId()).isEqualTo(7002L);
+
+        // Disable, alter, re-enable transitions + primary-first invariant
+        long tDisable = t0 + 10_000L;
+        ManagedWarehouse disabled = wh.withCNGroupEnabled("cg_burst_high", false, tDisable);
+        assertThat(disabled.getCNGroupByName("cg_burst_high").isEnabled()).isFalse();
+        assertThat(disabled.getCNGroupByName("cg_burst_high").getDisabledTimeMs()).isEqualTo(tDisable);
+        assertThat(disabled.getWorkerGroupIds().get(0)).isEqualTo(7001L);
+        assertThat(disabled.getAnyWorkerGroupId()).isEqualTo(7001L);
+
+        ManagedWarehouse altered = disabled.withAlteredCNGroup(
+                "cg_burst_high", Map.of(WarehousePropertyValidator.PROP_PRIORITY, "2"), "burst updated", tDisable + 5000L);
+        assertThat(altered.getCNGroupByName("cg_burst_high").getDisabledTimeMs()).isEqualTo(tDisable);
+        assertThat(altered.getCNGroupByName("cg_burst_high").getComment()).isEqualTo("burst updated");
+
+        // Gson round-trip preserves primary-first and all CNGroup fields
+        Gson gson = new MultiWarehouseGsonBuilderFactory().create().create();
+        ManagedWarehouse restored = (ManagedWarehouse) gson.fromJson(gson.toJson(altered, Warehouse.class), Warehouse.class);
+        assertThat(restored).isEqualTo(altered);
+        assertThat(restored.getWorkerGroupIds().get(0)).isEqualTo(7001L);
+        assertThat(restored.getAnyWorkerGroupId()).isEqualTo(7001L);
+        assertThat(restored.getCNGroupByName("cg_burst_high").getDisabledTimeMs()).isEqualTo(tDisable);
+
+        // Re-enable resets disabledTimeMs
+        ManagedWarehouse reEnabled = altered.withCNGroupEnabled("cg_burst_high", true, tDisable + 10_000L);
+        assertThat(reEnabled.getCNGroupByName("cg_burst_high").isEnabled()).isTrue();
+        assertThat(reEnabled.getCNGroupByName("cg_burst_high").getDisabledTimeMs()).isEqualTo(0L);
+
+        // Drop secondaries back down to primary only
+        ManagedWarehouse afterDrops = reEnabled
+                .withDroppedCNGroup("cg_burst_high", tDisable + 11_000L)
+                .withDroppedCNGroup("cg_mid_late", tDisable + 12_000L)
+                .withDroppedCNGroup("cg_mid_early_a", tDisable + 13_000L)
+                .withDroppedCNGroup("cg_mid_early_b", tDisable + 14_000L);
+        assertThat(afterDrops.hasMultipleCNGroups()).isFalse();
+        assertThat(afterDrops.getWorkerGroupIds()).containsExactly(7001L);
+        assertThat(afterDrops.getAnyWorkerGroupId()).isEqualTo(7001L);
+
+        // Cannot drop or disable default_cngroup
+        ManagedWarehouse finalWh = afterDrops;
+        assertThatThrownBy(() -> finalWh.withDroppedCNGroup(CNGroupMeta.DEFAULT_CNGROUP_NAME, tDisable + 15_000L))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> finalWh.withCNGroupEnabled(CNGroupMeta.DEFAULT_CNGROUP_NAME, false, tDisable + 15_000L))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testDrainGateValidateRemoveNodeFromCNGroup() throws DdlException {
+        long nowMs = System.currentTimeMillis();
+        Config.warehouse_cngroup_drain_quiet_sec = 60L;
+
+        ManagedWarehouse wh = ManagedWarehouse.create(
+                80L, "wh_drain", "", 100L, 8001L, Map.of(), nowMs - 300_000L);
+        CNGroupMeta burst = new CNGroupMeta(
+                101L, "cg_burst_1", 8002L, true, nowMs - 200_000L,
+                nowMs - 200_000L, 0L, "", Map.of(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "2"));
+        wh = wh.withAddedCNGroup(burst, nowMs - 200_000L);
+
+        ComputeNode primaryCn = new ComputeNode(1L, "10.0.2.1", 9050);
+        primaryCn.setWarehouseId(80L);
+        primaryCn.setWorkerGroupId(8001L);
+        primaryCn.setAlive(true);
+        primaryCn.updateResourceUsage(5, 100L, 200);
+
+        ComputeNode burstCn1 = new ComputeNode(2L, "10.0.2.2", 9050);
+        burstCn1.setWarehouseId(80L);
+        burstCn1.setWorkerGroupId(8002L);
+        burstCn1.setAlive(true);
+
+        ComputeNode burstCn2 = new ComputeNode(3L, "10.0.2.3", 9050);
+        burstCn2.setWarehouseId(80L);
+        burstCn2.setWorkerGroupId(8002L);
+        burstCn2.setAlive(true);
+        burstCn2.updateResourceUsage(0, 100L, 100);
+
+        SystemInfoService infoService = Mockito.mock(SystemInfoService.class);
+        Mockito.when(infoService.backendAndComputeNodeStream())
+                .thenAnswer(inv -> java.util.stream.Stream.of(primaryCn, burstCn1, burstCn2));
+
+        BaseSlotManager slotManager = Mockito.mock(BaseSlotManager.class);
+        ResourceUsageMonitor resourceUsageMonitor = Mockito.mock(ResourceUsageMonitor.class);
+        NodeMgr nodeMgr = Mockito.mock(NodeMgr.class);
+        Mockito.when(nodeMgr.getClusterInfo()).thenReturn(infoService);
+
+        GlobalStateMgr gsm = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(gsm.getNodeMgr()).thenReturn(nodeMgr);
+        Mockito.when(gsm.getSlotManager()).thenReturn(slotManager);
+        Mockito.when(gsm.getResourceUsageMonitor()).thenReturn(resourceUsageMonitor);
+
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+
+            // Mismatched explicit cnGroupName rejected
+            ManagedWarehouse enabledWh = wh;
+            assertThatThrownBy(() -> enabledWh.validateRemoveNodeFromCNGroup(burstCn1, CNGroupMeta.DEFAULT_CNGROUP_NAME))
+                    .isInstanceOf(DdlException.class);
+            assertThatThrownBy(() -> enabledWh.validateRemoveNodeFromCNGroup(burstCn1, "non_existent"))
+                    .isInstanceOf(DdlException.class);
+
+            // Primary CNGroup keeps Phase 1 behavior even when enabled and running queries
+            enabledWh.validateRemoveNodeFromCNGroup(primaryCn, "");
+            enabledWh.validateRemoveNodeFromCNGroup(primaryCn, CNGroupMeta.DEFAULT_CNGROUP_NAME);
+
+            // Available non-primary CN rejected while enabled
+            assertThatThrownBy(() -> enabledWh.validateRemoveNodeFromCNGroup(burstCn1, ""))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("disable");
+
+            // Dead, SHUTDOWN, and decommissioned non-primary CNs allowed unconditionally even while enabled
+            ComputeNode deadCn = new ComputeNode(4L, "10.0.2.4", 9050);
+            deadCn.setWarehouseId(80L);
+            deadCn.setWorkerGroupId(8002L);
+            deadCn.setAlive(true);
+            deadCn.setAlive(false);
+            enabledWh.validateRemoveNodeFromCNGroup(deadCn, "cg_burst_1");
+
+            ComputeNode decommCn = new ComputeNode(5L, "10.0.2.5", 9050);
+            decommCn.setWarehouseId(80L);
+            decommCn.setWorkerGroupId(8002L);
+            decommCn.setAlive(true);
+            decommCn.setDecommissioned(true);
+            enabledWh.validateRemoveNodeFromCNGroup(decommCn, "");
+
+            ComputeNode shutdownCn = new ComputeNode(6L, "10.0.2.6", 9050);
+            shutdownCn.setWarehouseId(80L);
+            shutdownCn.setWorkerGroupId(8002L);
+            shutdownCn.setAlive(true);
+            BackendHbResponse shutdownHb = new BackendHbResponse(6L, TStatusCode.SHUTDOWN, "shutting down");
+            shutdownCn.handleHbResponse(shutdownHb, false);
+            assertThat(shutdownCn.isAvailable()).isFalse();
+            enabledWh.validateRemoveNodeFromCNGroup(shutdownCn, "");
+
+            // Disabled but still within quiet period -> rejected
+            ManagedWarehouse recentlyDisabled = enabledWh.withCNGroupEnabled("cg_burst_1", false, nowMs - 10_000L);
+            assertThatThrownBy(() -> recentlyDisabled.validateRemoveNodeFromCNGroup(burstCn1, ""))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("quiet");
+
+            // Disabled past quiet period, but Leader slotManager reports running/pending slots on 8002 -> rejected
+            ManagedWarehouse quietElapsed = enabledWh.withCNGroupEnabled("cg_burst_1", false, nowMs - 120_000L);
+            TCNGroupLoadInfo busyBurst = new TCNGroupLoadInfo()
+                    .setCngroup_id(101L)
+                    .setWorker_group_id(8002L)
+                    .setRunning_queries(1)
+                    .setPending_queries(0);
+            TCNGroupLoadInfo busyPrimary = new TCNGroupLoadInfo()
+                    .setCngroup_id(100L)
+                    .setWorker_group_id(8001L)
+                    .setRunning_queries(5)
+                    .setPending_queries(3);
+            Mockito.when(slotManager.getCNGroupLoadInfos(80L)).thenReturn(List.of(busyPrimary, busyBurst));
+            burstCn1.updateResourceUsage(0, 100L, 100);
+            assertThatThrownBy(() -> quietElapsed.validateRemoveNodeFromCNGroup(burstCn1, ""))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("slot");
+
+            // Zero slots on burst (even while primary is busy!), but burstCn1 has stale/no resource report -> fail closed
+            TCNGroupLoadInfo idleBurst = new TCNGroupLoadInfo()
+                    .setCngroup_id(101L)
+                    .setWorker_group_id(8002L)
+                    .setRunning_queries(0)
+                    .setPending_queries(0);
+            Mockito.when(slotManager.getCNGroupLoadInfos(80L)).thenReturn(List.of(busyPrimary, idleBurst));
+
+            ComputeNode freshFailoverCn = new ComputeNode(7L, "10.0.2.7", 9050);
+            freshFailoverCn.setWarehouseId(80L);
+            freshFailoverCn.setWorkerGroupId(8002L);
+            freshFailoverCn.setAlive(true);
+            // No updateResourceUsage called -> isResourceUsageFresh() == false
+            Mockito.when(infoService.backendAndComputeNodeStream())
+                    .thenAnswer(inv -> java.util.stream.Stream.of(primaryCn, freshFailoverCn, burstCn2));
+            assertThatThrownBy(() -> quietElapsed.validateRemoveNodeFromCNGroup(freshFailoverCn, ""))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("resource usage");
+
+            // Fresh reports, but sibling alive CN in same CNGroup has numRunningQueries > 0 -> rejected
+            freshFailoverCn.updateResourceUsage(0, 100L, 100);
+            burstCn2.updateResourceUsage(2, 100L, 100);
+            assertThatThrownBy(() -> quietElapsed.validateRemoveNodeFromCNGroup(freshFailoverCn, ""))
+                    .isInstanceOf(DdlException.class)
+                    .hasMessageContaining("running");
+
+            // All 3 conditions hold (including dead sibling CN ignored) -> allowed!
+            burstCn2.updateResourceUsage(0, 100L, 100);
+            Mockito.when(infoService.backendAndComputeNodeStream())
+                    .thenAnswer(inv -> java.util.stream.Stream.of(primaryCn, freshFailoverCn, burstCn2, deadCn));
+            quietElapsed.validateRemoveNodeFromCNGroup(freshFailoverCn, "");
+            quietElapsed.validateRemoveNodeFromCNGroup(freshFailoverCn, "cg_burst_1");
+
+            // Tracker fallback when getCNGroupLoadInfos returns empty
+            Mockito.when(slotManager.getCNGroupLoadInfos(80L)).thenReturn(List.of());
+            BaseSlotTracker tracker = Mockito.mock(BaseSlotTracker.class);
+            LogicalSlot activeBurstSlot = Mockito.mock(LogicalSlot.class);
+            Mockito.when(activeBurstSlot.getWorkerGroupId()).thenReturn(8002L);
+            Mockito.when(activeBurstSlot.getState()).thenReturn(LogicalSlot.State.ALLOCATED);
+            Mockito.when(tracker.getSlots()).thenReturn(List.of(activeBurstSlot));
+            Mockito.when(slotManager.getSlotTracker(80L)).thenReturn(tracker);
+            assertThatThrownBy(() -> quietElapsed.validateRemoveNodeFromCNGroup(freshFailoverCn, ""))
+                    .isInstanceOf(DdlException.class);
+
+            // Quiet period <= 0 disables quiet wait
+            Config.warehouse_cngroup_drain_quiet_sec = 0L;
+            Mockito.when(slotManager.getCNGroupLoadInfos(80L)).thenReturn(List.of(idleBurst));
+            recentlyDisabled.validateRemoveNodeFromCNGroup(freshFailoverCn, "");
+        }
+    }
+
+    @Test
+    public void testShowWarehousesMultiCNGroupAndShowProcCoreMismatch() {
+        long t0 = 1_700_000_000_000L;
+        ManagedWarehouse wh = ManagedWarehouse.create(
+                90L, "wh_obs", "obs", 200L, 9001L, Map.of("size", "x4"), t0);
+        CNGroupMeta burst1 = new CNGroupMeta(
+                201L, "cg_burst_1", 9002L, true, t0 + 1000L, t0 + 1000L, 0L, "burst 1",
+                Map.of(WarehousePropertyValidator.PROP_PRIORITY, "10",
+                        WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "2"));
+        CNGroupMeta burst2 = new CNGroupMeta(
+                202L, "cg_burst_2", 9003L, false, t0 + 2000L, t0 + 2000L, t0 + 3000L, "disabled burst",
+                Map.of(WarehousePropertyValidator.PROP_PRIORITY, "20",
+                        WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES, "1"));
+        wh = wh.withAddedCNGroup(burst1, t0 + 1000L).withAddedCNGroup(burst2, t0 + 2000L);
+
+        ComputeNode cnPrimary = new ComputeNode(10L, "10.0.3.1", 9050);
+        cnPrimary.setWarehouseId(90L);
+        cnPrimary.setWorkerGroupId(9001L);
+        cnPrimary.setCpuCores(16);
+        cnPrimary.setAlive(true);
+
+        ComputeNode cnBurst1a = new ComputeNode(11L, "10.0.3.2", 9050);
+        cnBurst1a.setWarehouseId(90L);
+        cnBurst1a.setWorkerGroupId(9002L);
+        cnBurst1a.setCpuCores(16);
+        cnBurst1a.setAlive(true);
+
+        ComputeNode cnBurst1b = new ComputeNode(12L, "10.0.3.3", 9050);
+        cnBurst1b.setWarehouseId(90L);
+        cnBurst1b.setWorkerGroupId(9002L);
+        cnBurst1b.setCpuCores(16);
+        cnBurst1b.setAlive(true);
+
+        ComputeNode cnBurst2 = new ComputeNode(13L, "10.0.3.4", 9050);
+        cnBurst2.setWarehouseId(90L);
+        cnBurst2.setWorkerGroupId(9003L);
+        cnBurst2.setCpuCores(0); // unreported cores must not trigger mismatch
+        cnBurst2.setAlive(true);
+
+        SystemInfoService infoService = Mockito.mock(SystemInfoService.class);
+        Mockito.when(infoService.backendAndComputeNodeStream())
+                .thenAnswer(inv -> java.util.stream.Stream.of(cnPrimary, cnBurst1a, cnBurst1b, cnBurst2));
+
+        ComputeResourceProvider provider = Mockito.mock(ComputeResourceProvider.class);
+        Mockito.when(provider.getAliveComputeNodes(Mockito.argThat(r -> r != null && r.getWorkerGroupId() == 9001L)))
+                .thenReturn(List.of(cnPrimary));
+        // Only 1 of 2 nodes registered in StarMgr for burst1 -> below min_routable_nodes=2
+        Mockito.when(provider.getAliveComputeNodes(Mockito.argThat(r -> r != null && r.getWorkerGroupId() == 9002L)))
+                .thenReturn(List.of(cnBurst1a));
+        Mockito.when(provider.getAliveComputeNodes(Mockito.argThat(r -> r != null && r.getWorkerGroupId() == 9003L)))
+                .thenReturn(List.of(cnBurst2));
+
+        WarehouseManager warehouseMgr = Mockito.mock(WarehouseManager.class);
+        Mockito.when(warehouseMgr.getComputeResourceProvider()).thenReturn(provider);
+
+        BaseSlotManager slotManager = Mockito.mock(BaseSlotManager.class);
+        Mockito.when(slotManager.getCNGroupLoadInfos(90L)).thenReturn(List.of(
+                new TCNGroupLoadInfo().setCngroup_id(200L).setWorker_group_id(9001L)
+                        .setRunning_queries(4).setPending_queries(1),
+                new TCNGroupLoadInfo().setCngroup_id(201L).setWorker_group_id(9002L)
+                        .setRunning_queries(2).setPending_queries(0),
+                new TCNGroupLoadInfo().setCngroup_id(202L).setWorker_group_id(9003L)
+                        .setRunning_queries(0).setPending_queries(0)));
+
+        NodeMgr nodeMgr = Mockito.mock(NodeMgr.class);
+        Mockito.when(nodeMgr.getClusterInfo()).thenReturn(infoService);
+
+        GlobalStateMgr gsm = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(gsm.getNodeMgr()).thenReturn(nodeMgr);
+        Mockito.when(gsm.getSlotManager()).thenReturn(slotManager);
+        Mockito.when(gsm.getWarehouseMgr()).thenReturn(warehouseMgr);
+        Mockito.when(gsm.getVariableMgr()).thenReturn(new VariableMgr());
+
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+
+            // MaxClusterCount=3, CurrentClusterCount=2 (2 enabled), StartedClusters=1 (burst1 only has 1 registered < 2)
+            List<String> info1 = wh.getWarehouseInfo();
+            assertThat(info1.get(3)).isEqualTo("4"); // NodeCount
+            assertThat(info1.get(4)).isEqualTo("2"); // CurrentClusterCount
+            assertThat(info1.get(5)).isEqualTo("3"); // MaxClusterCount
+            assertThat(info1.get(6)).isEqualTo("1"); // StartedClusters
+
+            // Once both burst1 nodes are registered-alive -> StartedClusters=2
+            Mockito.when(provider.getAliveComputeNodes(Mockito.argThat(r -> r != null && r.getWorkerGroupId() == 9002L)))
+                    .thenReturn(List.of(cnBurst1a, cnBurst1b));
+            List<String> info2 = wh.getWarehouseInfo();
+            assertThat(info2.get(6)).isEqualTo("2");
+
+            // SUSPENDED -> StartedClusters=0
+            ManagedWarehouse suspended = wh.withState(WarehouseState.SUSPENDED, t0 + 5000L);
+            assertThat(suspended.getWarehouseInfo().get(6)).isEqualTo("0");
+
+            // SHOW PROC: homogeneous cores (16, 16, 16, 0) -> CoreMismatch=false
+            ProcResult procHomogeneous = wh.fetchResult();
+            int mismatchIdx = procHomogeneous.getColumnNames().indexOf("CoreMismatch");
+            assertThat(mismatchIdx).isGreaterThan(0);
+            assertThat(procHomogeneous.getRows()).hasSize(3);
+            assertThat(procHomogeneous.getRows().get(0).get(1)).isEqualTo(CNGroupMeta.DEFAULT_CNGROUP_NAME);
+            assertThat(procHomogeneous.getRows().get(1).get(1)).isEqualTo("cg_burst_1");
+            assertThat(procHomogeneous.getRows().get(2).get(1)).isEqualTo("cg_burst_2");
+            assertThat(procHomogeneous.getRows().get(0).get(mismatchIdx)).isEqualTo("false");
+            assertThat(procHomogeneous.getRows().get(1).get(mismatchIdx)).isEqualTo("false");
+
+            // Heterogeneous cores (16 vs 32) -> CoreMismatch=true
+            cnBurst1b.setCpuCores(32);
+            ProcResult procHeterogeneous = wh.fetchResult();
+            assertThat(procHeterogeneous.getRows().get(0).get(mismatchIdx)).isEqualTo("true");
+            assertThat(procHeterogeneous.getRows().get(1).get(mismatchIdx)).isEqualTo("true");
+        }
     }
 }

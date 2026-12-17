@@ -18,7 +18,7 @@ import com.starrocks.server.WarehouseEventListener;
 import com.starrocks.warehouse.Warehouse;
 
 /**
- * Extension listener interface adding suspend and resume warehouse lifecycle callbacks
+ * Extension listener interface adding suspend, resume, alter, and CNGroup lifecycle callbacks
  * without modifying upstream {@link WarehouseEventListener}.
  */
 public interface ExtendedWarehouseEventListener extends WarehouseEventListener {
@@ -44,5 +44,41 @@ public interface ExtendedWarehouseEventListener extends WarehouseEventListener {
      * @param wh the altered warehouse
      */
     default void onAlterWarehouse(Warehouse wh) {
+    }
+
+    /**
+     * Called when a CNGroup is created within a warehouse.
+     *
+     * @param wh the owning warehouse
+     * @param cg the newly created CNGroup metadata
+     */
+    default void onCreateCNGroup(Warehouse wh, CNGroupMeta cg) {
+    }
+
+    /**
+     * Called when a CNGroup is dropped from a warehouse.
+     *
+     * @param wh the owning warehouse
+     * @param cg the dropped CNGroup metadata
+     */
+    default void onDropCNGroup(Warehouse wh, CNGroupMeta cg) {
+    }
+
+    /**
+     * Called when a CNGroup is enabled within a warehouse.
+     *
+     * @param wh the owning warehouse
+     * @param cg the enabled CNGroup metadata
+     */
+    default void onEnableCNGroup(Warehouse wh, CNGroupMeta cg) {
+    }
+
+    /**
+     * Called when a CNGroup is disabled within a warehouse.
+     *
+     * @param wh the owning warehouse
+     * @param cg the disabled CNGroup metadata
+     */
+    default void onDisableCNGroup(Warehouse wh, CNGroupMeta cg) {
     }
 }

@@ -14,16 +14,17 @@
 
 package com.starrocks.extension.warehouse;
 
+import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Immutable metadata for a Compute Node Group (CNGroup) within a {@link ManagedWarehouse}.
- * Phase 1 multi-warehouse uses a single {@link #DEFAULT_CNGROUP_NAME} entry per warehouse.
  */
 public class CNGroupMeta {
     public static final String DEFAULT_CNGROUP_NAME = "default_cngroup";
@@ -38,6 +39,12 @@ public class CNGroupMeta {
     private boolean enabled;
     @SerializedName(value = "createTime")
     private long createTime;
+    @SerializedName(value = "updatedTime")
+    private long updatedTime;
+    @SerializedName(value = "disabledTimeMs")
+    private long disabledTimeMs;
+    @SerializedName(value = "comment")
+    private String comment;
     @SerializedName(value = "properties")
     private Map<String, String> properties;
 
@@ -45,16 +52,26 @@ public class CNGroupMeta {
      * No-arg constructor for Gson deserialization.
      */
     protected CNGroupMeta() {
+        this.comment = "";
         this.properties = new LinkedHashMap<>();
     }
 
     public CNGroupMeta(long id, String name, long workerGroupId, boolean enabled, long createTime,
+                       Map<String, String> properties) {
+        this(id, name, workerGroupId, enabled, createTime, createTime, 0L, "", properties);
+    }
+
+    public CNGroupMeta(long id, String name, long workerGroupId, boolean enabled, long createTime,
+                       long updatedTime, long disabledTimeMs, String comment,
                        Map<String, String> properties) {
         this.id = id;
         this.name = Objects.requireNonNull(name, "name cannot be null");
         this.workerGroupId = workerGroupId;
         this.enabled = enabled;
         this.createTime = createTime;
+        this.updatedTime = updatedTime;
+        this.disabledTimeMs = disabledTimeMs;
+        this.comment = comment == null ? "" : comment;
         this.properties = properties == null ? new LinkedHashMap<>() : new LinkedHashMap<>(properties);
     }
 
@@ -74,12 +91,91 @@ public class CNGroupMeta {
         return enabled;
     }
 
+    public boolean isPrimary() {
+        return DEFAULT_CNGROUP_NAME.equals(name);
+    }
+
     public long getCreateTime() {
         return createTime;
     }
 
+    public long getUpdatedTime() {
+        return updatedTime > 0L ? updatedTime : createTime;
+    }
+
+    public long getDisabledTimeMs() {
+        return disabledTimeMs;
+    }
+
+    public String getComment() {
+        return comment == null ? "" : comment;
+    }
+
     public Map<String, String> getProperties() {
         return properties == null ? Collections.emptyMap() : Collections.unmodifiableMap(properties);
+    }
+
+    public Optional<String> getProperty(String key) {
+        if (properties == null || key == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(properties.get(key));
+    }
+
+    public int getPriority() {
+        String raw = properties == null ? null : properties.get(WarehousePropertyValidator.PROP_PRIORITY);
+        if (Strings.isNullOrEmpty(raw)) {
+            return WarehousePropertyValidator.DEFAULT_PRIORITY;
+        }
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            return WarehousePropertyValidator.DEFAULT_PRIORITY;
+        }
+    }
+
+    public int getMinRoutableNodes() {
+        String raw = properties == null ? null : properties.get(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES);
+        if (Strings.isNullOrEmpty(raw)) {
+            return WarehousePropertyValidator.DEFAULT_MIN_ROUTABLE_NODES;
+        }
+        try {
+            int parsed = Integer.parseInt(raw);
+            return parsed >= 1 ? parsed : WarehousePropertyValidator.DEFAULT_MIN_ROUTABLE_NODES;
+        } catch (NumberFormatException e) {
+            return WarehousePropertyValidator.DEFAULT_MIN_ROUTABLE_NODES;
+        }
+    }
+
+    public String getAvailabilityZone() {
+        if (properties == null) {
+            return "";
+        }
+        return Strings.nullToEmpty(properties.get(WarehousePropertyValidator.PROP_AVAILABILITY_ZONE));
+    }
+
+    /**
+     * Returns a new {@link CNGroupMeta} with the requested enabled state.
+     * When disabling an already-disabled CNGroup, preserves the existing {@code disabledTimeMs};
+     * when enabling, resets {@code disabledTimeMs} to {@code 0L}.
+     */
+    public CNGroupMeta withEnabled(boolean enabled, long nowMs) {
+        long nextDisabledTimeMs = enabled ? 0L : (!this.enabled ? this.disabledTimeMs : nowMs);
+        return new CNGroupMeta(
+                id, name, workerGroupId, enabled, createTime,
+                nowMs, nextDisabledTimeMs, getComment(), getProperties());
+    }
+
+    /**
+     * Returns a new {@link CNGroupMeta} with updated properties and optional comment,
+     * preserving {@code disabledTimeMs}.
+     */
+    public CNGroupMeta withAltered(Map<String, String> newProps, String newComment, long nowMs) {
+        String effectiveComment = newComment != null ? newComment : getComment();
+        Map<String, String> effectiveProps = newProps != null ? newProps : getProperties();
+        return new CNGroupMeta(
+                id, name, workerGroupId, enabled, createTime,
+                nowMs, disabledTimeMs, effectiveComment, effectiveProps);
     }
 
     @Override
@@ -95,13 +191,17 @@ public class CNGroupMeta {
                 && workerGroupId == that.workerGroupId
                 && enabled == that.enabled
                 && createTime == that.createTime
+                && getUpdatedTime() == that.getUpdatedTime()
+                && disabledTimeMs == that.disabledTimeMs
                 && Objects.equals(name, that.name)
+                && Objects.equals(getComment(), that.getComment())
                 && Objects.equals(getProperties(), that.getProperties());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(id, name, workerGroupId, enabled, createTime, getProperties());
+        return Objects.hash(id, name, workerGroupId, enabled, createTime,
+                getUpdatedTime(), disabledTimeMs, getComment(), getProperties());
     }
 
     @Override
@@ -111,6 +211,9 @@ public class CNGroupMeta {
                 + ", workerGroupId=" + workerGroupId
                 + ", enabled=" + enabled
                 + ", createTime=" + createTime
+                + ", updatedTime=" + getUpdatedTime()
+                + ", disabledTimeMs=" + disabledTimeMs
+                + ", comment='" + getComment() + '\''
                 + ", properties=" + getProperties()
                 + '}';
     }
