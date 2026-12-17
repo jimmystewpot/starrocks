@@ -46,12 +46,14 @@ import java.util.Optional;
  */
 public class LogicalSlot {
     public static final long ABSENT_GROUP_ID = -1;
+    public static final long ABSENT_WORKER_GROUP_ID = -1L;
 
     private final TUniqueId slotId;
     private final String requestFeName;
 
     private final long warehouseId;
     private Optional<String> warehouseName = Optional.empty();
+    private long workerGroupId = ABSENT_WORKER_GROUP_ID;
 
     private final long groupId;
 
@@ -147,15 +149,22 @@ public class LogicalSlot {
                 .setFe_start_time_ms(feStartTimeMs)
                 .setNum_fragments(numFragments)
                 .setPipeline_dop(pipelineDop);
+        if (workerGroupId != ABSENT_WORKER_GROUP_ID) {
+            tslot.setWorker_group_id(workerGroupId);
+        }
 
         return tslot;
     }
 
     public static LogicalSlot fromThrift(TResourceLogicalSlot tslot) {
-        return new LogicalSlot(tslot.getSlot_id(), tslot.getRequest_fe_name(), tslot.getWarehouse_id(),
+        LogicalSlot slot = new LogicalSlot(tslot.getSlot_id(), tslot.getRequest_fe_name(), tslot.getWarehouse_id(),
                 tslot.getGroup_id(), tslot.getNum_slots(),
                 tslot.getExpired_pending_time_ms(), tslot.getExpired_allocated_time_ms(), tslot.getFe_start_time_ms(),
                 tslot.getNum_fragments(), tslot.getPipeline_dop());
+        if (tslot.isSetWorker_group_id()) {
+            slot.setWorkerGroupId(tslot.getWorker_group_id());
+        }
+        return slot;
     }
 
     public TUniqueId getSlotId() {
@@ -168,6 +177,14 @@ public class LogicalSlot {
 
     public long getWarehouseId() {
         return warehouseId;
+    }
+
+    public long getWorkerGroupId() {
+        return workerGroupId;
+    }
+
+    public void setWorkerGroupId(long workerGroupId) {
+        this.workerGroupId = workerGroupId;
     }
 
     public long getGroupId() {
@@ -249,6 +266,7 @@ public class LogicalSlot {
                 "slotId=" + DebugUtil.printId(slotId) +
                 ", requestFeName='" + requestFeName + '\'' +
                 ", warehouseId=" + warehouseId +
+                ", workerGroupId=" + workerGroupId +
                 ", groupId=" + groupId +
                 ", numPhysicalSlots=" + numPhysicalSlots +
                 ", expiredPendingTimeMs=" + TimeUtils.longToTimeString(expiredPendingTimeMs) +
