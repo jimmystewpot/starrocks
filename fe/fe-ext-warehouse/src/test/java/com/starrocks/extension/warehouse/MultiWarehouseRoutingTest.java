@@ -500,6 +500,69 @@ public class MultiWarehouseRoutingTest {
         assertThat(manager.getInFlightCount(burstWg)).isZero();
     }
 
+    @Test
+    public void testBeginUninitializedLazyComputeResourceDoesNotAliasSelectBurstOrIncrementInFlight() {
+        long whId = 80L;
+        long baseWg = 8001L;
+        long burstWg = 8002L;
+        ManagedWarehouse wh = ManagedWarehouse.create(whId, "wh_txn_alias", "", 800L, baseWg, Map.of(),
+                1_700_000_000_000L)
+                .withAddedCNGroup(new CNGroupMeta(801L, "cg_burst_1", burstWg, true,
+                        1_700_000_001_000L, Map.of("priority", "10")), 1_700_000_001_000L);
+        manager.replayCreateWarehouse(wh);
+        attachAliveNode(8010L, whId, baseWg);
+        attachAliveNode(8020L, whId, burstWg);
+
+        // Base saturated so user SELECT bursts to cg_burst_1
+        Mockito.when(slotManager.getCNGroupLoadInfos(whId)).thenReturn(List.of(
+                new TCNGroupLoadInfo().setCngroup_id(800L).setWorker_group_id(baseWg)
+                        .setRunning_queries(10).setPending_queries(2).setConcurrency_limit(10),
+                new TCNGroupLoadInfo().setCngroup_id(801L).setWorker_group_id(burstWg)
+                        .setRunning_queries(0).setPending_queries(0).setConcurrency_limit(10)));
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.setGlobalStateMgr(gsm);
+        ctx.setCurrentWarehouse("wh_txn_alias");
+
+        // 1. BEGIN creates an uninitialized LazyComputeResource (txnResource) WITHOUT calling .get()
+        StmtExecutor beginExec = mockExecutor(Mockito.mock(BeginStmt.class), false);
+        ctx.setExecutor(beginExec);
+        ctx.prepareComputeResourceForStatement(false);
+        ComputeResource txnResourceRaw = ctx.getCurrentComputeResource();
+        assertThat(txnResourceRaw).isInstanceOf(LazyComputeResource.class);
+        LazyComputeResource txnResource = (LazyComputeResource) txnResourceRaw;
+        assertThat(txnResource.isInitialized()).isFalse();
+
+        // 2. Subsequent SELECT runs prepareComputeResourceForStatement(true) and acquires CNGroupComputeResource(cg_burst_1)
+        StmtExecutor selectExec = mockExecutor(Mockito.mock(QueryStatement.class), false);
+        ctx.setExecutor(selectExec);
+        ctx.prepareComputeResourceForStatement(true);
+        // Preparing SELECT must detach the stale BEGIN lazy resource without materializing it
+        assertThat(txnResource.isInitialized()).isFalse();
+
+        ComputeResource selectLazy = ctx.getCurrentComputeResource();
+        assertThat(selectLazy).isInstanceOf(LazyComputeResource.class);
+        assertThat(selectLazy).isNotSameAs(txnResource);
+        ComputeResource selectMaterialized = ((LazyComputeResource) selectLazy).get();
+        assertThat(selectMaterialized).isExactlyInstanceOf(CNGroupComputeResource.class);
+        assertThat(((CNGroupComputeResource) selectMaterialized).getCnGroupName()).isEqualTo("cg_burst_1");
+        assertThat(manager.getInFlightCount(baseWg)).isZero();
+        assertThat(manager.getInFlightCount(burstWg)).isEqualTo(1);
+
+        // 3. Materializing txnResource.get() while ctx.executor is STILL selectExec must resolve to stock
+        // WarehouseComputeResource (NEVER CNGroupComputeResource) and MUST NOT increment or clobber inFlight.
+        ComputeResource txnMaterialized = txnResource.get();
+        assertThat(txnMaterialized).isExactlyInstanceOf(WarehouseComputeResource.class);
+        assertThat(txnMaterialized.getWorkerGroupId()).isEqualTo(baseWg);
+        assertThat(manager.getInFlightCount(baseWg)).isZero();
+        assertThat(manager.getInFlightCount(burstWg)).isEqualTo(1);
+
+        // Releasing SELECT's in-flight binding cleanly returns burst inFlight to 0
+        manager.releaseInFlightComputeResource(ctx);
+        assertThat(manager.getInFlightCount(baseWg)).isZero();
+        assertThat(manager.getInFlightCount(burstWg)).isZero();
+    }
+
     private static StmtExecutor mockExecutor(StatementBase parsedStmt, boolean internal) {
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(executor.getParsedStmt()).thenReturn(parsedStmt);

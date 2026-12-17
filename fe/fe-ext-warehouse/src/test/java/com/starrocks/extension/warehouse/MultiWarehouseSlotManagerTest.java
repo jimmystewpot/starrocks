@@ -1325,7 +1325,7 @@ public class MultiWarehouseSlotManagerTest {
         env.warehouses.put(whId, afterDropWh);
         manager.onDropCNGroup(afterDropWh, burstMeta);
         awaitUntil(() -> findLoadInfoAllowNull(manager.getCNGroupLoadInfos(whId), wgBurst) == null);
-        Mockito.verify(manager, Mockito.atLeastOnce()).clearHeldByMemoryGate(whId, wgBurst);
+        Mockito.verify(manager, Mockito.timeout(5000).atLeastOnce()).clearHeldByMemoryGate(whId, wgBurst);
 
         // While warehouse still has baseMemHeld active (or with a 2nd surviving group), targeting dropped wgBurst fails fast.
         ManagedWarehouse withAnotherBurst = afterDropWh.withAddedCNGroup(
@@ -1567,7 +1567,7 @@ public class MultiWarehouseSlotManagerTest {
         env.warehouses.put(whId, suspended);
         manager.onSuspendWarehouse(suspended);
         awaitUntil(() -> ((WarehouseSlotTracker) manager.getSlotTracker(whId)).isSuspended());
-        Mockito.verify(manager, Mockito.atLeastOnce()).clearHeldByMemoryGateForWarehouse(whId);
+        Mockito.verify(manager, Mockito.timeout(5000).atLeastOnce()).clearHeldByMemoryGateForWarehouse(whId);
 
         LogicalSlot slotWhileSuspended = createSlotForWG(whId, wgBurst, 1, 300_000L);
         manager.requireSlotAsync(slotWhileSuspended);
@@ -1575,6 +1575,57 @@ public class MultiWarehouseSlotManagerTest {
         assertThat(slotWhileSuspended.getState()).isEqualTo(LogicalSlot.State.CANCELLED);
         assertThat(env.rpcRequests.get(slotWhileSuspended.getSlotId()).getStatus().getError_msgs())
                 .anySatisfy(msg -> assertThat(msg).contains("has been suspended"));
+    }
+
+    @Test
+    public void testDropCNGroupForceRevertsToSingleGroupAndFailsFastOnDroppedWorkerGroup() throws Exception {
+        Config.enable_query_queue_v2 = true;
+        long whId = 511L;
+        long wgBase = 5111L;
+        long wgBurst = 5112L;
+
+        CNGroupMeta baseMeta = new CNGroupMeta(5211L, CNGroupMeta.DEFAULT_CNGROUP_NAME, wgBase, true, FE_START_MS,
+                Map.of(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "4"));
+        CNGroupMeta burstMeta = new CNGroupMeta(5212L, "cg_burst_1", wgBurst, true, FE_START_MS + 1,
+                Map.of(WarehousePropertyValidator.PROP_QQ_CONCURRENCY_LIMIT, "4"));
+        ManagedWarehouse wh = createMultiCNGroupWarehouse(whId, "wh_revert_single", Map.of(), baseMeta, burstMeta);
+
+        ComputeNode cnBase = healthyCNGroupNode(191L, whId, wgBase, 16, 10 * GB, 100 * GB, 100);
+        ComputeNode cnBurst = healthyCNGroupNode(291L, whId, wgBurst, 16, 10 * GB, 100 * GB, 100);
+
+        TestEnv env = setupMultiCNGroupTestEnv(List.of(wh), List.of(cnBase, cnBurst));
+        ResourceUsageMonitor monitor = new ResourceUsageMonitor();
+        MultiWarehouseSlotManager manager = track(new MultiWarehouseSlotManager(monitor));
+        env.setSlotManager(manager);
+        manager.doStart();
+
+        WarehouseSlotTracker tracker = (WarehouseSlotTracker) manager.getSlotTracker(whId);
+        assertThat(tracker.isMultiCNGroupMode()).isTrue();
+
+        // DROP CNGROUP FORCE on cg_burst_1 while 0 active slots on default_cngroup reverts multiGroupMode -> false.
+        ManagedWarehouse afterDropWh = wh.withDroppedCNGroup("cg_burst_1", FE_START_MS + 1000L);
+        env.warehouses.put(whId, afterDropWh);
+        manager.onDropCNGroup(afterDropWh, burstMeta);
+        awaitUntil(() -> !tracker.isMultiCNGroupMode());
+
+        // An in-flight slot carrying the dropped burst workerGroupId must fail fast instead of entering single-group queue.
+        LogicalSlot staleBurstSlot = createSlotForWG(whId, wgBurst, 1, 300_000L);
+        manager.requireSlotAsync(staleBurstSlot);
+        awaitUntil(() -> env.rpcRequests.containsKey(staleBurstSlot.getSlotId()));
+        assertThat(staleBurstSlot.getState()).isEqualTo(LogicalSlot.State.CANCELLED);
+        TStatus staleStatus = env.rpcRequests.get(staleBurstSlot.getSlotId()).getStatus();
+        assertThat(staleStatus.getStatus_code()).isEqualTo(TStatusCode.INTERNAL_ERROR);
+        assertThat(staleStatus.getError_msgs()).anySatisfy(msg -> assertThat(msg).contains(String.valueOf(wgBurst)));
+        assertThat(tracker.getCurrentCurrency()).isZero();
+        assertThat(tracker.getQueuePendingLength()).isZero();
+
+        // Meanwhile, a slot targeting the primary workerGroupId (or ABSENT_WORKER_GROUP_ID) still allocates normally.
+        LogicalSlot primarySlot = createSlotForWG(whId, wgBase, 1, 300_000L);
+        manager.requireSlotAsync(primarySlot);
+        awaitUntil(() -> env.rpcRequests.containsKey(primarySlot.getSlotId()));
+        assertThat(env.rpcRequests.get(primarySlot.getSlotId()).getStatus().getStatus_code())
+                .isEqualTo(TStatusCode.OK);
+        assertThat(tracker.getCurrentCurrency()).isEqualTo(1);
     }
 
     private static ManagedWarehouse createMultiCNGroupWarehouse(long id, String name, Map<String, String> whProps,

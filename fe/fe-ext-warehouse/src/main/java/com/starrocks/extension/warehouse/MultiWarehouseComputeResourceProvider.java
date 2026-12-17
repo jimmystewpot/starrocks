@@ -14,6 +14,7 @@
 
 package com.starrocks.extension.warehouse;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
@@ -625,6 +626,25 @@ public class MultiWarehouseComputeResourceProvider implements ComputeResourcePro
      */
     public void invalidateWorkerGroupCache(long workerGroupId) {
         workerGroupCache.remove(workerGroupId);
+    }
+
+    /**
+     * Removes per-warehouse routing state (round-robin cursor and selection lock) when a
+     * warehouse is dropped.
+     */
+    public void invalidateWarehouse(long warehouseId) {
+        roundRobinCursors.remove(warehouseId);
+        selectionLocks.remove(warehouseId);
+    }
+
+    @VisibleForTesting
+    boolean hasRoundRobinCursorForTesting(long warehouseId) {
+        return roundRobinCursors.containsKey(warehouseId);
+    }
+
+    @VisibleForTesting
+    boolean hasSelectionLockForTesting(long warehouseId) {
+        return selectionLocks.containsKey(warehouseId);
     }
 
     /**

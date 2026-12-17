@@ -75,6 +75,8 @@ import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TxnStateCallbackFactory;
 import com.starrocks.type.IntegerType;
 import com.starrocks.warehouse.Warehouse;
+import com.starrocks.warehouse.cngroup.CRAcquireContext;
+import com.starrocks.warehouse.cngroup.CRAcquireStrategy;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import com.starrocks.warehouse.cngroup.LazyComputeResource;
 import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
@@ -1257,6 +1259,47 @@ public class MultiWarehouseManagerTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    public void testDropWarehouseInvalidatesProviderPerWarehouseMaps() throws Exception {
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_inval_drop", Map.of(), null));
+        manager.createCnGroup(new CreateCnGroupStmt(false, "wh_inval_drop", "cg_burst_1", "", Map.of()));
+        ManagedWarehouse wh = (ManagedWarehouse) manager.getWarehouse("wh_inval_drop");
+        long whId = wh.getId();
+        long primaryWg = wh.getPrimaryWorkerGroupId();
+        long burstWg = wh.getCNGroupByName("cg_burst_1").getWorkerGroupId();
+
+        ComputeNode cn1 = new ComputeNode(8101L, "10.0.8.1", 9050);
+        cn1.setWarehouseId(whId);
+        cn1.setWorkerGroupId(primaryWg);
+        cn1.setAlive(true);
+        systemInfoService.addComputeNode(cn1);
+
+        ComputeNode cn2 = new ComputeNode(8102L, "10.0.8.2", 9050);
+        cn2.setWarehouseId(whId);
+        cn2.setWorkerGroupId(burstWg);
+        cn2.setAlive(true);
+        systemInfoService.addComputeNode(cn2);
+
+        Mockito.when(gsm.isLeader()).thenReturn(true);
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(primaryWg)).thenReturn(List.of(8101L));
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(burstWg)).thenReturn(List.of(8102L));
+
+        MultiWarehouseComputeResourceProvider provider =
+                (MultiWarehouseComputeResourceProvider) manager.getComputeResourceProvider();
+        CRAcquireContext randomCtx = CRAcquireContext.of(whId, CRAcquireStrategy.RANDOM, null,
+                CRAcquireContext.Intent.READ_QUERY, null);
+        assertThat(provider.acquireComputeResource(wh, randomCtx)).isPresent();
+        assertThat(provider.hasRoundRobinCursorForTesting(whId)).isTrue();
+        assertThat(provider.hasSelectionLockForTesting(whId)).isTrue();
+
+        systemInfoService.dropComputeNode(cn1);
+        systemInfoService.dropComputeNode(cn2);
+        manager.dropWarehouse(new DropWarehouseStmt(false, "wh_inval_drop"));
+
+        assertThat(provider.hasRoundRobinCursorForTesting(whId)).isFalse();
+        assertThat(provider.hasSelectionLockForTesting(whId)).isFalse();
     }
 
     @FunctionalInterface

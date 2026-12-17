@@ -693,6 +693,63 @@ public class ManagedWarehouseTest {
     }
 
     @Test
+    public void testDrainGateIgnoresAliveDecommissionedSiblingCN() throws DdlException {
+        long nowMs = System.currentTimeMillis();
+        Config.warehouse_cngroup_drain_quiet_sec = 60L;
+
+        ManagedWarehouse wh = ManagedWarehouse.create(
+                81L, "wh_drain_decomm", "", 110L, 8101L, Map.of(), nowMs - 300_000L);
+        CNGroupMeta burst = new CNGroupMeta(
+                111L, "cg_burst_1", 8102L, true, nowMs - 200_000L,
+                nowMs - 200_000L, 0L, "", Map.of());
+        wh = wh.withAddedCNGroup(burst, nowMs - 200_000L)
+                .withCNGroupEnabled("cg_burst_1", false, nowMs - 120_000L);
+
+        ComputeNode cnA = new ComputeNode(10L, "10.0.2.10", 9050);
+        cnA.setWarehouseId(81L);
+        cnA.setWorkerGroupId(8102L);
+        cnA.setAlive(true);
+        cnA.updateResourceUsage(0, 100L, 100);
+        assertThat(cnA.isAvailable()).isTrue();
+        assertThat(cnA.isResourceUsageFresh()).isTrue();
+
+        ComputeNode cnB = new ComputeNode(11L, "10.0.2.11", 9050);
+        cnB.setWarehouseId(81L);
+        cnB.setWorkerGroupId(8102L);
+        cnB.setAlive(true);
+        cnB.setDecommissioned(true);
+        assertThat(cnB.isAlive()).isTrue();
+        assertThat(cnB.isAvailable()).isFalse();
+        assertThat(cnB.isResourceUsageFresh()).isFalse();
+
+        SystemInfoService infoService = Mockito.mock(SystemInfoService.class);
+        Mockito.when(infoService.backendAndComputeNodeStream())
+                .thenAnswer(inv -> java.util.stream.Stream.of(cnA, cnB));
+
+        BaseSlotManager slotManager = Mockito.mock(BaseSlotManager.class);
+        TCNGroupLoadInfo idleBurst = new TCNGroupLoadInfo()
+                .setCngroup_id(111L)
+                .setWorker_group_id(8102L)
+                .setRunning_queries(0)
+                .setPending_queries(0);
+        Mockito.when(slotManager.getCNGroupLoadInfos(81L)).thenReturn(List.of(idleBurst));
+
+        NodeMgr nodeMgr = Mockito.mock(NodeMgr.class);
+        Mockito.when(nodeMgr.getClusterInfo()).thenReturn(infoService);
+
+        GlobalStateMgr gsm = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(gsm.getNodeMgr()).thenReturn(nodeMgr);
+        Mockito.when(gsm.getSlotManager()).thenReturn(slotManager);
+
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+
+            wh.validateRemoveNodeFromCNGroup(cnA, "", nowMs);
+            wh.validateRemoveNodeFromCNGroup(cnA, "cg_burst_1", nowMs);
+        }
+    }
+
+    @Test
     public void testShowWarehousesMultiCNGroupAndShowProcCoreMismatch() {
         long t0 = 1_700_000_000_000L;
         ManagedWarehouse wh = ManagedWarehouse.create(
