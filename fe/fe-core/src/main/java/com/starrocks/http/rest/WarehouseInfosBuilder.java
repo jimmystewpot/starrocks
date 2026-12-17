@@ -17,22 +17,21 @@ package com.starrocks.http.rest;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import com.starrocks.metric.WarehouseMetricMgr;
+import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.thrift.TCNGroupLoadInfo;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.WarehouseInfo;
 import com.starrocks.warehouse.WarehouseLoadStatusInfo;
 
+import java.util.List;
 import java.util.Map;
 
 public class WarehouseInfosBuilder {
     private final Map<Long, WarehouseInfo> warehouseToInfo = Maps.newHashMap();
 
     public static WarehouseInfosBuilder makeBuilderFromMetricAndMgrs() {
-        WarehouseInfosBuilder builder = new WarehouseInfosBuilder();
-
-        for (Warehouse warehouse : GlobalStateMgr.getCurrentState().getWarehouseMgr().getAllWarehouses()) {
-            builder.withWarehouseInfo(new WarehouseInfo(warehouse.getId(), warehouse.getName()));
-        }
+        WarehouseInfosBuilder builder = makeBuilderForCNGroupLoadsOnly();
 
         return builder
                 .withNumUnfinishedQueries(WarehouseMetricMgr.getUnfinishedQueries())
@@ -42,6 +41,25 @@ public class WarehouseInfosBuilder {
                 .withLoadStatusInfo(GlobalStateMgr.getCurrentState().getLoadMgr().getWarehouseLoadInfo())
                 .withLoadStatusInfo(GlobalStateMgr.getCurrentState().getRoutineLoadMgr().getWarehouseLoadInfo())
                 .withLoadStatusInfo(GlobalStateMgr.getCurrentState().getStreamLoadMgr().getWarehouseLoadInfo());
+    }
+
+    public static WarehouseInfosBuilder makeBuilderForCNGroupLoadsOnly() {
+        WarehouseInfosBuilder builder = new WarehouseInfosBuilder();
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        BaseSlotManager slotManager = globalStateMgr.getSlotManager();
+
+        for (Warehouse warehouse : globalStateMgr.getWarehouseMgr().getAllWarehouses()) {
+            WarehouseInfo info = new WarehouseInfo(warehouse.getId(), warehouse.getName());
+            if (slotManager != null) {
+                List<TCNGroupLoadInfo> cngroupLoads = slotManager.getCNGroupLoadInfos(warehouse.getId());
+                if (cngroupLoads != null && !cngroupLoads.isEmpty()) {
+                    info.setCNGroupLoads(cngroupLoads);
+                }
+            }
+            builder.withWarehouseInfo(info);
+        }
+
+        return builder;
     }
 
     @VisibleForTesting
@@ -87,6 +105,9 @@ public class WarehouseInfosBuilder {
             destInfo.increaseNumUnfinishedBackupJobs(info.getNumUnfinishedBackupJobs());
             destInfo.increaseNumUnfinishedRestoreJobs(info.getNumUnfinishedRestoreJobs());
             destInfo.updateLastFinishedJobTimeMs(info.getLastFinishedJobTimestampMs());
+            if (info.getCNGroupLoads() != null && !info.getCNGroupLoads().isEmpty()) {
+                destInfo.setCNGroupLoads(info.getCNGroupLoads());
+            }
         }
         return this;
     }

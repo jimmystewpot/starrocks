@@ -596,9 +596,8 @@ public class SystemInfoService implements GsonPostProcessable {
 
     /*
      * The arg warehouse and cnGroupName can be null or empty,
-     * which means ignore warehouse and cngroup when dropping compute node,
-     * otherwise they will be checked and an exception will be thrown if they are not matched.
-     * If the warehouse is null or empty, the cnGroupName will be ignored.
+     * which skips warehouse-name matching when dropping a compute node,
+     * while CNGroup removal validation still runs unconditionally whenever the node's warehouse exists.
      */
     public void dropComputeNode(String host, int heartbeatPort, String warehouse, String cnGroupName)
             throws DdlException {
@@ -608,26 +607,24 @@ public class SystemInfoService implements GsonPostProcessable {
                     NetUtils.getHostPortInAccessibleFormat(host, heartbeatPort) + "]");
         }
 
+        WarehouseManager warehouseMgr = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        Warehouse wh = warehouseMgr != null
+                ? warehouseMgr.getWarehouseAllowNull(dropComputeNode.getWarehouseId()) : null;
         if (!Strings.isNullOrEmpty(warehouse)) {
             // check if the warehouse exist
-            if (GlobalStateMgr.getCurrentState().getWarehouseMgr().getWarehouseAllowNull(warehouse) == null) {
+            if (warehouseMgr == null || warehouseMgr.getWarehouseAllowNull(warehouse) == null) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, String.format("name: %s", warehouse));
             }
 
             // check if warehouseName is right
-            Warehouse wh = GlobalStateMgr.getCurrentState().getWarehouseMgr()
-                    .getWarehouseAllowNull(dropComputeNode.getWarehouseId());
-            if (wh != null) {
-                if (!warehouse.equalsIgnoreCase(wh.getName())) {
-                    throw new DdlException("compute node [" + host + ":" + heartbeatPort +
-                            "] does not exist in warehouse " + warehouse);
-                }
-                if (!Strings.isNullOrEmpty(cnGroupName)) {
-                    // validate cnGroupName if provided
-                    wh.validateRemoveNodeFromCNGroup(dropComputeNode, cnGroupName);
-                }
+            if (wh != null && !warehouse.equalsIgnoreCase(wh.getName())) {
+                throw new DdlException("compute node [" + host + ":" + heartbeatPort +
+                        "] does not exist in warehouse " + warehouse);
             }
             // Allow drop compute node if `wh` is null for whatever reason
+        }
+        if (wh != null) {
+            wh.validateRemoveNodeFromCNGroup(dropComputeNode, Strings.nullToEmpty(cnGroupName));
         }
 
         // try to record the historical backend nodes
@@ -716,9 +713,9 @@ public class SystemInfoService implements GsonPostProcessable {
     /*
      * Final entry of dropping backend.
      * The arg warehouse and cnGroupName can be null or empty,
-     * which means ignore warehouse and cngroup when dropping compute node,
-     * otherwise they will be checked and an exception will be thrown if they are not matched.
-     * If the warehouse is null or empty, the cnGroupName will be ignored.
+     * which skips warehouse-name matching when dropping a backend.
+     * CNGroup removal validation runs whenever the node's warehouse exists and either
+     * needCheckWithoutForce is true or cnGroupName is explicitly specified.
      */
     public void dropBackend(String host, int heartbeatPort, String warehouse, String cnGroupName,
                             boolean needCheckWithoutForce) throws DdlException {
@@ -729,29 +726,27 @@ public class SystemInfoService implements GsonPostProcessable {
                     NetUtils.getHostPortInAccessibleFormat(host, heartbeatPort) + "]");
         }
 
+        WarehouseManager warehouseMgr = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        Warehouse wh = warehouseMgr != null
+                ? warehouseMgr.getWarehouseAllowNull(droppedBackend.getWarehouseId()) : null;
         if (!Strings.isNullOrEmpty(warehouse)) {
             // check if the warehouse exist
-            if (GlobalStateMgr.getCurrentState().getWarehouseMgr().getWarehouseAllowNull(warehouse) == null) {
+            if (warehouseMgr == null || warehouseMgr.getWarehouseAllowNull(warehouse) == null) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, String.format("name: %s", warehouse));
             }
 
             // check if warehouseName is right
-            Warehouse wh = GlobalStateMgr.getCurrentState().getWarehouseMgr()
-                    .getWarehouseAllowNull(droppedBackend.getWarehouseId());
-            if (wh != null) {
-                if (!warehouse.equalsIgnoreCase(wh.getName())) {
-                    LOG.warn("warehouseName in dropBackends is not equal, " +
-                                    "warehouseName from dropBackendClause is {}, while actual one is {}",
-                            warehouse, wh.getName());
-                    throw new DdlException("backend [" + host + ":" + heartbeatPort +
-                            "] does not exist in warehouse " + warehouse);
-                }
-                if (!Strings.isNullOrEmpty(cnGroupName)) {
-                    // validate cnGroupName if provided
-                    wh.validateRemoveNodeFromCNGroup(droppedBackend, cnGroupName);
-                }
+            if (wh != null && !warehouse.equalsIgnoreCase(wh.getName())) {
+                LOG.warn("warehouseName in dropBackends is not equal, " +
+                                "warehouseName from dropBackendClause is {}, while actual one is {}",
+                        warehouse, wh.getName());
+                throw new DdlException("backend [" + host + ":" + heartbeatPort +
+                        "] does not exist in warehouse " + warehouse);
             }
             // allow dropping the node if `wh` is null for whatever reason
+        }
+        if (wh != null && (needCheckWithoutForce || !Strings.isNullOrEmpty(cnGroupName))) {
+            wh.validateRemoveNodeFromCNGroup(droppedBackend, Strings.nullToEmpty(cnGroupName));
         }
 
         if (needCheckWithoutForce) {
