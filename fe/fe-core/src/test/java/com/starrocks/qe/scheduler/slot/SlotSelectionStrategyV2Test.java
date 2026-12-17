@@ -16,6 +16,8 @@ package com.starrocks.qe.scheduler.slot;
 
 import com.google.api.client.util.Lists;
 import com.google.common.collect.ImmutableList;
+import com.starrocks.catalog.ResourceGroup;
+import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.metric.MetricRepo;
@@ -32,8 +34,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -48,6 +53,7 @@ public class SlotSelectionStrategyV2Test {
     private String prevQueryQueueV2ScheduleStrategy;
     private int prevMaxQueryQueueHistorySlotsNumber = 0;
     private int prevQueryQueueConcurrencyLimit = -1;
+    private boolean prevEnableGroupLevelQueryQueue = false;
 
     private SlotManager slotManager;
 
@@ -63,11 +69,13 @@ public class SlotSelectionStrategyV2Test {
         prevQueryQueueV2ScheduleStrategy = Config.query_queue_v2_schedule_strategy;
         prevMaxQueryQueueHistorySlotsNumber = Config.max_query_queue_history_slots_number;
         prevQueryQueueConcurrencyLimit = GlobalVariable.getQueryQueueConcurrencyLimit();
+        prevEnableGroupLevelQueryQueue = GlobalVariable.isEnableGroupLevelQueryQueue();
         Config.enable_query_queue_v2 = true;
         Config.query_queue_v2_concurrency_level = 0;
         Config.query_queue_v2_schedule_strategy = QueryQueueOptions.SchedulePolicy.SWRR.name();
         Config.max_query_queue_history_slots_number = 0;
         GlobalVariable.setQueryQueueConcurrencyLimit(-1);
+        GlobalVariable.setEnableGroupLevelQueryQueue(false);
 
         ResourceUsageMonitor resourceUsageMonitor = new ResourceUsageMonitor();
         slotManager = new SlotManager(resourceUsageMonitor);
@@ -82,6 +90,7 @@ public class SlotSelectionStrategyV2Test {
         Config.query_queue_v2_schedule_strategy = prevQueryQueueV2ScheduleStrategy;
         Config.max_query_queue_history_slots_number = prevMaxQueryQueueHistorySlotsNumber;
         GlobalVariable.setQueryQueueConcurrencyLimit(prevQueryQueueConcurrencyLimit);
+        GlobalVariable.setEnableGroupLevelQueryQueue(prevEnableGroupLevelQueryQueue);
 
         BackendResourceStat.getInstance().reset();
     }
@@ -365,8 +374,12 @@ public class SlotSelectionStrategyV2Test {
     }
 
     private static LogicalSlot generateSlot(int numSlots) {
+        return generateSlot(numSlots, LogicalSlot.ABSENT_GROUP_ID);
+    }
+
+    private static LogicalSlot generateSlot(int numSlots, long groupId) {
         return new LogicalSlot(UUIDUtil.genTUniqueId(), "fe", WarehouseManager.DEFAULT_WAREHOUSE_ID,
-                LogicalSlot.ABSENT_GROUP_ID, numSlots, 0, 0, 0, 0, 0);
+                groupId, numSlots, 0, 0, 0, 0, 0);
     }
 
     @Test
@@ -865,5 +878,378 @@ public class SlotSelectionStrategyV2Test {
         } finally {
             GlobalVariable.setQueryQueueMemUsedPctLimit(prevLimit);
         }
+    }
+
+    @Test
+    public void testWeightedRoundRobinQueuePredicatePeakAndPoll() {
+        final long g1 = 101L;
+        final long g2 = 102L;
+        SlotSelectionStrategyV2.WeightedRoundRobinQueue queue =
+                new SlotSelectionStrategyV2.WeightedRoundRobinQueue(128, 1);
+
+        SlotSelectionStrategyV2.SlotContext g1Slot1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g1));
+        SlotSelectionStrategyV2.SlotContext g1Slot2 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g1));
+        SlotSelectionStrategyV2.SlotContext g2Slot1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g2));
+
+        queue.add(g1Slot1);
+        queue.add(g1Slot2);
+        queue.add(g2Slot1);
+
+        Predicate<SlotSelectionStrategyV2.SlotContext> notG1 = ctx -> ctx.getSlot().getGroupId() != g1;
+
+        assertThat(queue.peak(notG1)).isSameAs(g2Slot1);
+        assertThat(queue.poll(notG1)).isSameAs(g2Slot1);
+        assertThat(queue.size()).isEqualTo(2);
+
+        // When predicate matches nothing across all sub-queues, peak(predicate) must return null
+        // without mutating any sub-queue's state or skipTimes.
+        SlotSelectionStrategyV2.WeightedRoundRobinQueue.SlotSubQueue[] subQueues = queue.getSubQueues();
+        int[] statesBefore = new int[subQueues.length];
+        long[] skipTimesBefore = new long[subQueues.length];
+        for (int i = 0; i < subQueues.length; i++) {
+            statesBefore[i] = subQueues[i].getState();
+            skipTimesBefore[i] = subQueues[i].getSkipTimes();
+        }
+
+        assertThat(queue.peak(notG1)).isNull();
+        assertThat(queue.poll(notG1)).isNull();
+        for (int i = 0; i < subQueues.length; i++) {
+            assertThat(subQueues[i].getState()).isEqualTo(statesBefore[i]);
+            assertThat(subQueues[i].getSkipTimes()).isEqualTo(skipTimesBefore[i]);
+        }
+
+        // Remaining G1 slots must stay in exact FIFO order (g1Slot1 ahead of g1Slot2).
+        assertThat(queue.poll()).isSameAs(g1Slot1);
+        assertThat(queue.poll()).isSameAs(g1Slot2);
+        assertThat(queue.isEmpty()).isTrue();
+    }
+
+    @Test
+    public void testShortJobFirstAlgoPredicatePeakAndPoll() {
+        final long g1 = 101L;
+        final long g2 = 102L;
+        ShortJobFirstAlgo algo = new ShortJobFirstAlgo();
+
+        SlotSelectionStrategyV2.SlotContext smallG1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g1));
+        SlotSelectionStrategyV2.SlotContext mediumG2 = new SlotSelectionStrategyV2.SlotContext(generateSlot(4, g2));
+        SlotSelectionStrategyV2.SlotContext largeG1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(8, g1));
+
+        algo.add(smallG1);
+        algo.add(mediumG2);
+        algo.add(largeG1);
+
+        Predicate<SlotSelectionStrategyV2.SlotContext> notG1 = ctx -> ctx.getSlot().getGroupId() != g1;
+        Predicate<SlotSelectionStrategyV2.SlotContext> alwaysFalse = ctx -> false;
+
+        assertThat(algo.peak(notG1)).isSameAs(mediumG2);
+        assertThat(algo.poll(notG1)).isSameAs(mediumG2);
+        assertThat(algo.size()).isEqualTo(2);
+        assertThat(algo.peak()).isSameAs(smallG1);
+
+        assertThat(algo.peak(alwaysFalse)).isNull();
+        assertThat(algo.poll(alwaysFalse)).isNull();
+        assertThat(algo.size()).isEqualTo(2);
+        assertThat(algo.poll()).isSameAs(smallG1);
+        assertThat(algo.poll()).isSameAs(largeG1);
+        assertThat(algo.isEmpty()).isTrue();
+    }
+
+    private static ResourceGroup createResourceGroup(long id, String name, int concurrencyLimit) {
+        ResourceGroup rg = new ResourceGroup();
+        rg.setId(id);
+        rg.setName(name);
+        rg.setConcurrencyLimit(concurrencyLimit);
+        return rg;
+    }
+
+    private static void mockResourceGroups(Map<Long, ResourceGroup> groups) {
+        new MockUp<ResourceGroupMgr>() {
+            @Mock
+            public ResourceGroup getResourceGroup(long id) {
+                return groups.get(id);
+            }
+        };
+    }
+
+    @Test
+    public void testGroupConcurrencyLimitNormalSlots() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long g1 = 1001L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, createResourceGroup(g1, "g1", 1));
+        mockResourceGroups(groups);
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        LogicalSlot s1 = generateSlot(2, g1);
+        LogicalSlot s2 = generateSlot(2, g1);
+        slotTracker.requireSlot(s1);
+        slotTracker.requireSlot(s2);
+
+        List<LogicalSlot> firstBatch = strategy.peakSlotsToAllocate(slotTracker);
+        assertThat(firstBatch).containsExactly(s1);
+        slotTracker.allocateSlot(s1);
+
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+
+        slotTracker.releaseSlot(s1.getSlotId());
+        List<LogicalSlot> secondBatch = strategy.peakSlotsToAllocate(slotTracker);
+        assertThat(secondBatch).containsExactly(s2);
+    }
+
+    @Test
+    public void testGroupConcurrencyLimitCombinedSmallAndNormalSlots() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long g1 = 1001L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, createResourceGroup(g1, "g1", 2));
+        mockResourceGroups(groups);
+        new MockUp<QueryQueueOptions.V2>() {
+            @Mock
+            public int getTotalSmallSlots() {
+                return 4;
+            }
+        };
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        LogicalSlot small1 = generateSlot(1, g1);
+        LogicalSlot normal1 = generateSlot(2, g1);
+        LogicalSlot normal2 = generateSlot(2, g1);
+        slotTracker.requireSlot(small1);
+        slotTracker.requireSlot(normal1);
+        slotTracker.requireSlot(normal2);
+
+        List<LogicalSlot> batch = strategy.peakSlotsToAllocate(slotTracker);
+        assertThat(batch).containsExactly(small1, normal1);
+        batch.forEach(slotTracker::allocateSlot);
+
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+
+        slotTracker.releaseSlot(small1.getSlotId());
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(normal2);
+    }
+
+    @Test
+    public void testGroupConcurrencyLimitNoHeadOfLineBlockingSwrrAndSjf() {
+        for (QueryQueueOptions.SchedulePolicy policy : List.of(
+                QueryQueueOptions.SchedulePolicy.SWRR, QueryQueueOptions.SchedulePolicy.SJF)) {
+            useWideFbeCapacityForSchedulingTests();
+            Config.query_queue_v2_schedule_strategy = policy.name();
+            GlobalVariable.setEnableGroupLevelQueryQueue(true);
+
+            final long g1 = 1001L;
+            final long g2 = 1002L;
+            Map<Long, ResourceGroup> groups = new HashMap<>();
+            groups.put(g1, createResourceGroup(g1, "g1", 1));
+            groups.put(g2, createResourceGroup(g2, "g2", 2));
+            mockResourceGroups(groups);
+            new MockUp<QueryQueueOptions.V2>() {
+                @Mock
+                public int getTotalSmallSlots() {
+                    return 4;
+                }
+            };
+
+            // Normal slots: G1 has 2 queued ahead of G2.
+            SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+            SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+            LogicalSlot g1s1 = generateSlot(2, g1);
+            LogicalSlot g1s2 = generateSlot(2, g1);
+            LogicalSlot g2s1 = generateSlot(4, g2);
+            slotTracker.requireSlot(g1s1);
+            slotTracker.requireSlot(g1s2);
+            slotTracker.requireSlot(g2s1);
+
+            List<LogicalSlot> batch = strategy.peakSlotsToAllocate(slotTracker);
+            assertThat(batch).containsExactlyInAnyOrder(g1s1, g2s1);
+            batch.forEach(slotTracker::allocateSlot);
+            assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+
+            // Small slots: G1 has 2 small slots ahead of G2 small slot.
+            SlotSelectionStrategyV2 smallStrategy = createSlotSelectionStrategy();
+            SlotTracker smallTracker = new SlotTracker(slotManager, ImmutableList.of(smallStrategy));
+            LogicalSlot g1Small1 = generateSlot(1, g1);
+            LogicalSlot g1Small2 = generateSlot(1, g1);
+            LogicalSlot g2Small1 = generateSlot(1, g2);
+            smallTracker.requireSlot(g1Small1);
+            smallTracker.requireSlot(g1Small2);
+            smallTracker.requireSlot(g2Small1);
+
+            List<LogicalSlot> smallBatch = smallStrategy.peakSlotsToAllocate(smallTracker);
+            assertThat(smallBatch).containsExactlyInAnyOrder(g1Small1, g2Small1);
+            smallBatch.forEach(smallTracker::allocateSlot);
+            assertThat(smallStrategy.peakSlotsToAllocate(smallTracker)).isEmpty();
+        }
+    }
+
+    @Test
+    public void testGroupConcurrencyLimitDisabledWhenGlobalFlagOff() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(false);
+        final long g1 = 1001L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, createResourceGroup(g1, "g1", 1));
+        mockResourceGroups(groups);
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        LogicalSlot s1 = generateSlot(2, g1);
+        LogicalSlot s2 = generateSlot(2, g1);
+        slotTracker.requireSlot(s1);
+        slotTracker.requireSlot(s2);
+
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactlyInAnyOrder(s1, s2);
+    }
+
+    @Test
+    public void testGroupConcurrencyLimitAbsentDroppedAndIneffectiveGroupsAllowed() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long droppedGroup = 2001L;
+        final long unlimitedGroup = 2002L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(unlimitedGroup, createResourceGroup(unlimitedGroup, "unlimited", 0));
+        mockResourceGroups(groups);
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        LogicalSlot absent1 = generateSlot(2, LogicalSlot.ABSENT_GROUP_ID);
+        LogicalSlot absent2 = generateSlot(2, LogicalSlot.ABSENT_GROUP_ID);
+        LogicalSlot dropped1 = generateSlot(2, droppedGroup);
+        LogicalSlot dropped2 = generateSlot(2, droppedGroup);
+        LogicalSlot unlimited1 = generateSlot(2, unlimitedGroup);
+        LogicalSlot unlimited2 = generateSlot(2, unlimitedGroup);
+
+        List<LogicalSlot> all = List.of(absent1, absent2, dropped1, dropped2, unlimited1, unlimited2);
+        all.forEach(slotTracker::requireSlot);
+
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactlyInAnyOrderElementsOf(all);
+    }
+
+    @Test
+    public void testReleasingPendingSlotDoesNotUnderflowGroupAllocatedCount() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long g1 = 1001L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, createResourceGroup(g1, "g1", 1));
+        mockResourceGroups(groups);
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        LogicalSlot s1 = generateSlot(2, g1);
+        LogicalSlot s2Pending = generateSlot(2, g1);
+        LogicalSlot s3 = generateSlot(2, g1);
+
+        slotTracker.requireSlot(s1);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s1);
+        slotTracker.allocateSlot(s1);
+
+        // Queue s2Pending and cancel/release it while still pending.
+        slotTracker.requireSlot(s2Pending);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+        slotTracker.releaseSlot(s2Pending.getSlotId());
+
+        // s1 is still running, so s3 must remain blocked.
+        slotTracker.requireSlot(s3);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+
+        // Once s1 finishes, s3 is admitted.
+        slotTracker.releaseSlot(s1.getSlotId());
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s3);
+    }
+
+    @Test
+    public void testExpiredAllocatedSlotReleaseAndDynamicAlterGroupLimit() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long g1 = 1001L;
+        ResourceGroup rg = createResourceGroup(g1, "g1", 1);
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, rg);
+        mockResourceGroups(groups);
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        LogicalSlot s1 = generateSlot(2, g1);
+        LogicalSlot s2 = generateSlot(2, g1);
+        LogicalSlot s3 = generateSlot(2, g1);
+        slotTracker.requireSlot(s1);
+        slotTracker.requireSlot(s2);
+        slotTracker.requireSlot(s3);
+
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s1);
+        slotTracker.allocateSlot(s1);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+
+        // Dynamic ALTER RESOURCE GROUP: increase concurrency_limit from 1 to 2.
+        rg.setConcurrencyLimit(2);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s2);
+        slotTracker.allocateSlot(s2);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).isEmpty();
+
+        // Simulate expired allocated slot release via slotTracker.releaseSlot.
+        slotTracker.releaseSlot(s1.getSlotId());
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s3);
+        slotTracker.allocateSlot(s3);
+
+        // Release all remaining allocated slots and ensure clean zero state.
+        slotTracker.releaseSlot(s2.getSlotId());
+        slotTracker.releaseSlot(s3.getSlotId());
+        LogicalSlot s4 = generateSlot(2, g1);
+        slotTracker.requireSlot(s4);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s4);
+    }
+
+    @Test
+    public void testSaturatedGroupLookupMemoizedPerBatch() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long g1 = 1001L;
+        final long g2 = 1002L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, createResourceGroup(g1, "g1", 1));
+        groups.put(g2, createResourceGroup(g2, "g2", 2));
+        AtomicInteger g1Lookups = new AtomicInteger();
+        new MockUp<ResourceGroupMgr>() {
+            @Mock
+            public ResourceGroup getResourceGroup(long id) {
+                if (id == g1) {
+                    g1Lookups.incrementAndGet();
+                }
+                return groups.get(id);
+            }
+        };
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        // Allocate 1 slot for g1 so g1 is already saturated.
+        LogicalSlot runningG1 = generateSlot(2, g1);
+        slotTracker.requireSlot(runningG1);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(runningG1);
+        slotTracker.allocateSlot(runningG1);
+
+        // Queue 10 more slots for saturated g1 ahead of 1 slot for g2.
+        for (int i = 0; i < 10; i++) {
+            slotTracker.requireSlot(generateSlot(2, g1));
+        }
+        LogicalSlot g2Slot = generateSlot(2, g2);
+        slotTracker.requireSlot(g2Slot);
+
+        g1Lookups.set(0);
+        List<LogicalSlot> batch = strategy.peakSlotsToAllocate(slotTracker);
+        assertThat(batch).containsExactly(g2Slot);
+        assertThat(g1Lookups.get()).isEqualTo(1);
     }
 }
