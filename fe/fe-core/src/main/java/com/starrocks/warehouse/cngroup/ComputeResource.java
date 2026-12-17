@@ -31,4 +31,11 @@ public interface ComputeResource {
      * @return: the id of the worker group
      */
     long getWorkerGroupId();
+
+    /**
+     * Whether this compute resource is scoped to a single statement and must not outlive it.
+     */
+    default boolean isStatementScoped() {
+        return false;
+    }
 }

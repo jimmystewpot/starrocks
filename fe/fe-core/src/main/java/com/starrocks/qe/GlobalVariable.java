@@ -265,7 +265,7 @@ public final class GlobalVariable {
     @VariableMgr.VarAttr(name = CNGROUP_LOW_WATERMARK_CPU_USED_PERMILLE)
     private static long cngroupLowWatermarkCPUUsedPermille = 600;
 
-    @VariableMgr.VarAttr(name = CNGROUP_SCHEDULE_MODE)
+    @VariableMgr.VarAttr(name = CNGROUP_SCHEDULE_MODE, flag = VariableMgr.GLOBAL)
     private static String cngroupScheduleMode = "standard";
 
     @VariableMgr.VarAttr(name = ENABLE_QUERY_HISTORY, flag = VariableMgr.GLOBAL)

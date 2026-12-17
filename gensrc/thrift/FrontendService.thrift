@@ -1913,6 +1913,7 @@ struct TResourceLogicalSlot {
 
     100: optional i32 num_fragments
     101: optional i32 pipeline_dop
+    102: optional i64 worker_group_id
 }
 
 struct TRequireSlotRequest {
@@ -1944,6 +1945,21 @@ struct TReleaseSlotResponse {
 }
 
 struct TGetWarehousesRequest {
+    1: optional bool cngroup_loads_only
+}
+
+struct TCNGroupLoadInfo {
+    1: optional i64 cngroup_id
+    2: optional i64 worker_group_id
+    3: optional i32 running_queries
+    4: optional i32 pending_queries
+    5: optional i32 concurrency_limit
+    6: optional double max_mem_used_pct
+    7: optional i32 max_cpu_used_permille
+    8: optional bool memory_gate_blocked
+    9: optional i32 alive_nodes
+    10: optional i32 allocated_slots
+    11: optional i32 max_slots
 }
 
 struct TWarehouseInfo {
@@ -1954,6 +1970,7 @@ struct TWarehouseInfo {
     5: optional i64 num_unfinished_backup_jobs
     6: optional i64 num_unfinished_restore_jobs
     7: optional i64 last_finished_job_timestamp_ms
+    100: optional list<TCNGroupLoadInfo> cngroup_loads
 }
 
 struct TGetWarehousesResponse {

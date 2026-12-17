@@ -74,6 +74,11 @@ public class LazyComputeResource implements ComputeResource {
     }
 
     @Override
+    public boolean isStatementScoped() {
+        return isInitialized() && get().isStatementScoped();
+    }
+
+    @Override
     public String toString() {
         return "{warehouseId=" + warehouseId +
                 ", computeResource=" + (isInitialized() ? get().toString() : "not initialized") +
