@@ -829,6 +829,42 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。`MultiWarehouseComputeResourceProvider` 中按 Worker Group 缓存 StarMgr Worker（计算节点）ID 列表的生存时间（TTL，单位为毫秒）。启用缓存可减少查询规划和资源可用性检查时的 StarMgr RPC 调用；同时每次读取仍会实时校验 FE 节点是否存在及其 `isAlive()` 存活状态，因此下线或失活的计算节点会立即被排除，无需等待缓存过期。执行 `DROP WAREHOUSE` 时也会显式失效对应 Worker Group 的缓存条目。设置为 `0` 或负数会禁用缓存，使每次查询直接向 StarMgr 请求节点列表。
 - 引入版本: -
 
+### `warehouse_cngroup_load_sync_interval_ms`
+
+- 默认值: 500
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。当任意 Warehouse 拥有多个 CNGroup 时，Follower 和 Observer FE 轮询 Leader FE 的轻量级 `getWarehouses(cngroup_loads_only=true)` RPC 以获取各 CNGroup 负载快照的时间间隔（毫秒）。
+- 引入版本: -
+
+### `warehouse_cngroup_load_stale_ms`
+
+- 默认值: 5000
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。Follower 和 Observer FE 上已同步的 CNGroup 负载快照在被判定为过期（stale）之前的最大留存时长（毫秒）。当快照过期时，`STANDARD` 路由会回退至主 CNGroup，`RANDOM` 路由会回退至轮询（round-robin）调度。
+- 引入版本: -
+
+### `warehouse_max_cngroups_per_warehouse`
+
+- 默认值: 16
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。单个 Warehouse 中允许拥有的最大 CNGroup 数量（包含主 CNGroup `default_cngroup`）。
+- 引入版本: -
+
+### `warehouse_cngroup_drain_quiet_sec`
+
+- 默认值: 60
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 仅适用于存算分离多 Warehouse 模式（`enable_multi_warehouse` 为 `true` 时生效）。执行 `DISABLE CNGROUP` 后，FE 允许对可用的非主计算节点（CN）执行 `DROP COMPUTE NODE` 之前的最短静默期（秒），该检查在无排队或运行中槽位以及 CN 上报的运行中查询数为 0 的条件之上额外生效。用于保护缩容期间从查询规划到槽位分配窗口的安全性。取值 `<= 0` 时禁用静默等待。
+- 引入版本: -
+
 ## 数据湖
 
 ### `files_enable_insert_push_down_column_type`

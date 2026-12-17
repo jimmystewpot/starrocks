@@ -828,6 +828,42 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Time-to-live (TTL) in milliseconds for the per-worker-group cache of StarMgr worker (compute node) IDs in `MultiWarehouseComputeResourceProvider`. Caching reduces StarMgr RPC calls during query planning and resource availability checks, while FE node existence and `isAlive()` liveness filtering still run on every read so dead or shut-down compute nodes are excluded immediately. Cached entries for a dropped warehouse's worker groups are also explicitly invalidated on `DROP WAREHOUSE`. Setting this item to `0` or a negative value disables the cache so every lookup queries StarMgr directly.
 - Introduced in: -
 
+### `warehouse_cngroup_load_sync_interval_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Interval in milliseconds at which Follower and Observer FEs poll the Leader FE's lightweight `getWarehouses(cngroup_loads_only=true)` RPC for per-CNGroup load snapshots when any warehouse has more than one CNGroup.
+- Introduced in: -
+
+### `warehouse_cngroup_load_stale_ms`
+
+- Default: 5000
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Maximum age in milliseconds of a synced CNGroup load snapshot on Follower and Observer FEs before it is considered stale. When a snapshot is stale, `STANDARD` routing falls back to the primary CNGroup and `RANDOM` routing falls back to round-robin.
+- Introduced in: -
+
+### `warehouse_max_cngroups_per_warehouse`
+
+- Default: 16
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Maximum number of CNGroups allowed in a single warehouse, including the primary `default_cngroup`.
+- Introduced in: -
+
+### `warehouse_cngroup_drain_quiet_sec`
+
+- Default: 60
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Minimum quiet period in seconds after `DISABLE CNGROUP` before FE allows `DROP COMPUTE NODE` on an available non-primary CN (in addition to zero pending and running slots and fresh CN-reported zero running queries). Guards the planning-to-slot window during scale-in. Values `<= 0` disable the quiet wait.
+- Introduced in: -
+
 ## Data Lake
 
 ### `files_enable_insert_push_down_column_type`

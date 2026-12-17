@@ -829,6 +829,42 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。`MultiWarehouseComputeResourceProvider` がワーカーグループごとに保持する StarMgr ワーカー（コンピュートノード）ID キャッシュの有効期限（TTL、ミリ秒）。キャッシュによりクエリプランニングやリソース可用性チェック時の StarMgr RPC 呼び出しを削減できますが、読み取りごとに FE 上のノード存在確認と `isAlive()` による生存チェックが実施されるため、停止またはダウンしたコンピュートノードはキャッシュ期限を待たずに即座に除外されます。また、`DROP WAREHOUSE` の実行時にも該当ワーカーグループのキャッシュエントリは明示的に無効化されます。`0` 以下の値を設定するとキャッシュが無効になり、毎回 StarMgr へ直接問い合わせます。
 - 導入時期：-
 
+### `warehouse_cngroup_load_sync_interval_ms`
+
+- デフォルト：500
+- タイプ：Long
+- 単位：ミリ秒
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。いずれかの Warehouse が複数の CNGroup を持つ場合に、Follower および Observer FE が Leader FE の軽量な `getWarehouses(cngroup_loads_only=true)` RPC をポーリングして CNGroup ごとの負荷スナップショットを取得する間隔（ミリ秒）。
+- 導入時期：-
+
+### `warehouse_cngroup_load_stale_ms`
+
+- デフォルト：5000
+- タイプ：Long
+- 単位：ミリ秒
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。Follower および Observer FE 上で同期された CNGroup 負荷スナップショットが古い（stale）とみなされるまでの最大経過時間（ミリ秒）。スナップショットが古い場合、`STANDARD` ルーティングはプライマリ CNGroup にフォールバックし、`RANDOM` ルーティングはラウンドロビンにフォールバックします。
+- 導入時期：-
+
+### `warehouse_max_cngroups_per_warehouse`
+
+- デフォルト：16
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。単一の Warehouse 内で許可される CNGroup の最大数（プライマリ CNGroup である `default_cngroup` を含む）。
+- 導入時期：-
+
+### `warehouse_cngroup_drain_quiet_sec`
+
+- デフォルト：60
+- タイプ：Long
+- 単位：Seconds
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。`DISABLE CNGROUP` の実行後、利用可能な非プライマリ CN に対して FE が `DROP COMPUTE NODE` を許可するまでの最小クワイエット期間（秒）。保留中および実行中のスロットが 0 であること、ならびに CN から報告された実行中クエリ数が最新で 0 であることに加えて適用されます。スケールイン時のプランニングからスロット確保までの時間窓を保護します。`0` 以下の値を設定するとクワイエット待機が無効になります。
+- 導入時期：-
+
 ## データレイク
 
 ### `files_enable_insert_push_down_column_type`
