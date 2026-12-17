@@ -2388,4 +2388,26 @@ public class QueryQueueManagerTest extends SchedulerTestBase {
             running.onFinished();
         }
     }
+
+    @Test
+    public void testMaybeWaitHonorsMaxPendingTimeoutCap() throws Exception {
+        GlobalVariable.setEnableQueryQueueSelect(true);
+        GlobalVariable.setQueryQueueConcurrencyLimit(1);
+        GlobalVariable.setQueryQueuePendingTimeoutSecond(60);
+
+        DefaultCoordinator running = runNoPendingQuery();
+        try {
+            DefaultCoordinator pending = getSchedulerWithQueryId("select count(1) from lineitem");
+            long startMs = System.currentTimeMillis();
+            assertThatThrownBy(() -> manager.maybeWait(connectContext, pending, 500L))
+                    .isInstanceOf(StarRocksException.class)
+                    .hasMessageContaining("pending timeout");
+            long elapsedMs = System.currentTimeMillis() - startMs;
+            assertThat(elapsedMs).isLessThan(5000L);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> GlobalStateMgr.getCurrentState().getSlotManager().getSlots().size() == 1);
+        } finally {
+            running.onFinished();
+        }
+    }
 }

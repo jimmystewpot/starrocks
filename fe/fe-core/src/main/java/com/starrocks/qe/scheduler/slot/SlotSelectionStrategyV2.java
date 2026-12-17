@@ -19,6 +19,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.MetricRepo;
@@ -34,6 +35,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -164,6 +166,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
 
         List<LogicalSlot> slotsToAllocate = Lists.newArrayList();
         Map<Long, Integer> selectedInBatchByGroup = Maps.newHashMap();
+        Set<Long> saturatedGroupIds = Sets.newHashSet();
         // allocate small slots
         int curNumAllocatedSmallSlots = numAllocatedSmallSlots;
         for (SlotContext slotContext : requiringSmallSlots.values()) {
@@ -171,7 +174,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             if (!isSmallSlotAvailable(slotTracker, slot, curNumAllocatedSmallSlots, slotsToAllocate.size())) {
                 break;
             }
-            if (!isGroupConcurrencyLimitAvailable(slot, selectedInBatchByGroup)) {
+            if (!isGroupConcurrencyLimitAvailable(slot, selectedInBatchByGroup, saturatedGroupIds)) {
                 continue;
             }
             if (!isMemoryAvailable(memoryGate, idle, slotsToAllocate.size())) {
@@ -192,8 +195,8 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
 
         // allocate normal slots
         int numAllocatedSlots = slotTracker.getNumAllocatedSlots() - numAllocatedSmallSlots;
-        Predicate<SlotContext> groupAvailable =
-                slotContext -> isGroupConcurrencyLimitAvailable(slotContext.getSlot(), selectedInBatchByGroup);
+        Predicate<SlotContext> groupAvailable = slotContext ->
+                isGroupConcurrencyLimitAvailable(slotContext.getSlot(), selectedInBatchByGroup, saturatedGroupIds);
         while (!requiringQueue.isEmpty()) {
             SlotContext slotContext = requiringQueue.peak(groupAvailable);
             if (slotContext == null) {
@@ -304,7 +307,9 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         return slotTracker.getCurrentCurrency() + numSelectedQueriesInBatch < queryQueueConcurrencyLimit;
     }
 
-    private boolean isGroupConcurrencyLimitAvailable(LogicalSlot slot, Map<Long, Integer> selectedInBatchByGroup) {
+    private boolean isGroupConcurrencyLimitAvailable(LogicalSlot slot,
+                                                     Map<Long, Integer> selectedInBatchByGroup,
+                                                     Set<Long> saturatedGroupIds) {
         if (!GlobalVariable.isEnableGroupLevelQueryQueue()) {
             return true;
         }
@@ -312,13 +317,20 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         if (groupId == LogicalSlot.ABSENT_GROUP_ID) {
             return true;
         }
+        if (saturatedGroupIds.contains(groupId)) {
+            return false;
+        }
         ResourceGroup group = GlobalStateMgr.getCurrentState().getResourceGroupMgr().getResourceGroup(groupId);
         if (group == null || !group.isConcurrencyLimitEffective()) {
             return true;
         }
         int allocated = allocatedGroupIdToQueryCount.getOrDefault(groupId, 0);
         int selectedInBatch = selectedInBatchByGroup.getOrDefault(groupId, 0);
-        return allocated + selectedInBatch < group.getConcurrencyLimit();
+        if (allocated + selectedInBatch >= group.getConcurrencyLimit()) {
+            saturatedGroupIds.add(groupId);
+            return false;
+        }
+        return true;
     }
 
     private static boolean isMemoryAvailable(Supplier<MemoryAdmissionGate.Status> memoryGate, boolean idle,

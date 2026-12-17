@@ -1210,4 +1210,46 @@ public class SlotSelectionStrategyV2Test {
         slotTracker.requireSlot(s4);
         assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(s4);
     }
+
+    @Test
+    public void testSaturatedGroupLookupMemoizedPerBatch() {
+        useWideFbeCapacityForSchedulingTests();
+        GlobalVariable.setEnableGroupLevelQueryQueue(true);
+        final long g1 = 1001L;
+        final long g2 = 1002L;
+        Map<Long, ResourceGroup> groups = new HashMap<>();
+        groups.put(g1, createResourceGroup(g1, "g1", 1));
+        groups.put(g2, createResourceGroup(g2, "g2", 2));
+        AtomicInteger g1Lookups = new AtomicInteger();
+        new MockUp<ResourceGroupMgr>() {
+            @Mock
+            public ResourceGroup getResourceGroup(long id) {
+                if (id == g1) {
+                    g1Lookups.incrementAndGet();
+                }
+                return groups.get(id);
+            }
+        };
+
+        SlotSelectionStrategyV2 strategy = createSlotSelectionStrategy();
+        SlotTracker slotTracker = new SlotTracker(slotManager, ImmutableList.of(strategy));
+
+        // Allocate 1 slot for g1 so g1 is already saturated.
+        LogicalSlot runningG1 = generateSlot(2, g1);
+        slotTracker.requireSlot(runningG1);
+        assertThat(strategy.peakSlotsToAllocate(slotTracker)).containsExactly(runningG1);
+        slotTracker.allocateSlot(runningG1);
+
+        // Queue 10 more slots for saturated g1 ahead of 1 slot for g2.
+        for (int i = 0; i < 10; i++) {
+            slotTracker.requireSlot(generateSlot(2, g1));
+        }
+        LogicalSlot g2Slot = generateSlot(2, g2);
+        slotTracker.requireSlot(g2Slot);
+
+        g1Lookups.set(0);
+        List<LogicalSlot> batch = strategy.peakSlotsToAllocate(slotTracker);
+        assertThat(batch).containsExactly(g2Slot);
+        assertThat(g1Lookups.get()).isEqualTo(1);
+    }
 }

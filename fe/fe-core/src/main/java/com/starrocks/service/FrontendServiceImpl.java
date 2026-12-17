@@ -2039,13 +2039,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
 
         if (pipelineCoord != null) {
-            if (pipelineTask.isFinalState()) {
+            if (pipelineTask.isFinalStateLocked()) {
                 QeProcessorImpl.INSTANCE.unregisterQuery(pipelineLoadId);
                 throw new StarRocksException("stream load task has already finished: "
                         + DebugUtil.printId(pipelineLoadId));
             }
             try {
-                QueryQueueManager.getInstance().maybeWait(context, pipelineCoord);
+                QueryQueueManager.getInstance().maybeWait(context, pipelineCoord, timeoutMs);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 QeProcessorImpl.INSTANCE.unregisterQuery(pipelineLoadId);
@@ -2054,7 +2054,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 QeProcessorImpl.INSTANCE.unregisterQuery(pipelineLoadId);
                 throw e;
             }
-            if (pipelineTask.isFinalState()) {
+            if (pipelineTask.isFinalStateLocked()) {
                 QeProcessorImpl.INSTANCE.unregisterQuery(pipelineLoadId);
                 throw new StarRocksException("stream load task was cancelled while waiting in query queue: "
                         + DebugUtil.printId(pipelineLoadId));

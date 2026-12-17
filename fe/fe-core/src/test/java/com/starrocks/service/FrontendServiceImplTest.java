@@ -3636,13 +3636,15 @@ public class FrontendServiceImplTest {
         AtomicInteger maybeWaitCalls = new AtomicInteger();
         AtomicBoolean writeLockAcquiredInsideMaybeWait = new AtomicBoolean(false);
         AtomicInteger observedTimeoutS = new AtomicInteger(-1);
+        AtomicReference<Long> observedMaxPendingTimeoutMs = new AtomicReference<>(-1L);
         AtomicBoolean loadingStartedBeforeMaybeWait = new AtomicBoolean(true);
 
         new MockUp<QueryQueueManager>() {
             @Mock
-            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord) {
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs) {
                 maybeWaitCalls.incrementAndGet();
                 observedTimeoutS.set(ctx.getSessionVariable().getQueryTimeoutS());
+                observedMaxPendingTimeoutMs.set(maxPendingTimeoutMs);
                 loadingStartedBeforeMaybeWait.set(task.getLoadStartTimeMs() > 0);
                 // If table READ lock were still held across maybeWait(), acquiring WRITE lock here would fail.
                 Locker writeLocker = new Locker();
@@ -3658,6 +3660,7 @@ public class FrontendServiceImplTest {
         try {
             TStreamLoadPutRequest req = buildPipelineStreamLoadPutRequest(txnId, loadId);
             req.setTimeout(123);
+            req.setThrift_rpc_timeout_ms(8000);
             ConnectContext ctx = new ConnectContext();
             TExecPlanFragmentParams plan = impl.streamLoadPutImpl(ctx, req);
             Assertions.assertNotNull(plan);
@@ -3666,6 +3669,8 @@ public class FrontendServiceImplTest {
             Assertions.assertTrue(writeLockAcquiredInsideMaybeWait.get(),
                     "Table READ lock must be released before calling QueryQueueManager.maybeWait()");
             Assertions.assertEquals(123, observedTimeoutS.get());
+            Assertions.assertEquals(6000L, observedMaxPendingTimeoutMs.get(),
+                    "maybeWait() must be capped to 3/4 of thrift_rpc_timeout_ms");
             Assertions.assertFalse(loadingStartedBeforeMaybeWait.get(),
                     "markLoadingStarted() must be called after maybeWait() succeeds");
             Assertions.assertTrue(task.getLoadStartTimeMs() > 0);
@@ -3674,6 +3679,37 @@ public class FrontendServiceImplTest {
             QeProcessorImpl.INSTANCE.unregisterQuery(loadId);
             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
                     .abortTransaction(db.getId(), txnId, "test cleanup");
+            Config.enable_pipeline_stream_load = savedFlag;
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutPipelineUnmockedWithQueryQueueLoadDisabled() throws Exception {
+        boolean savedFlag = Config.enable_pipeline_stream_load;
+        boolean savedQueueLoad = GlobalVariable.isEnableQueryQueueLoad();
+        Config.enable_pipeline_stream_load = true;
+        GlobalVariable.setEnableQueryQueueLoad(false);
+        FrontendServiceImpl impl = newPipelineStreamLoadFrontendService();
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        long txnId = beginSyncStreamLoadTxn(impl, "test_pipeline_unmocked_" + UUID.randomUUID());
+        TUniqueId loadId = UUIDUtil.genTUniqueId();
+        StreamLoadTask task = GlobalStateMgr.getCurrentState().getStreamLoadMgr().getSyncSteamLoadTaskByTxnId(txnId);
+        try {
+            TStreamLoadPutRequest req = buildPipelineStreamLoadPutRequest(txnId, loadId);
+            ConnectContext ctx = new ConnectContext();
+            TExecPlanFragmentParams plan = impl.streamLoadPutImpl(ctx, req);
+            Assertions.assertNotNull(plan);
+            Assertions.assertTrue(plan.is_pipeline);
+            Assertions.assertTrue(task.getLoadStartTimeMs() > 0);
+            Assertions.assertInstanceOf(DefaultCoordinator.class, QeProcessorImpl.INSTANCE.getCoordinator(loadId));
+            DefaultCoordinator coord = (DefaultCoordinator) QeProcessorImpl.INSTANCE.getCoordinator(loadId);
+            Assertions.assertNotNull(coord.getSlot(),
+                    "Real QueryQueueManager.maybeWait() should attach a slot via LocalSlotProvider");
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(loadId);
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .abortTransaction(db.getId(), txnId, "test cleanup");
+            GlobalVariable.setEnableQueryQueueLoad(savedQueueLoad);
             Config.enable_pipeline_stream_load = savedFlag;
         }
     }
@@ -3690,7 +3726,8 @@ public class FrontendServiceImplTest {
         StreamLoadTask task = GlobalStateMgr.getCurrentState().getStreamLoadMgr().getSyncSteamLoadTaskByTxnId(txnId);
         new MockUp<QueryQueueManager>() {
             @Mock
-            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord) throws StarRocksException {
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs)
+                    throws StarRocksException {
                 throw new StarRocksException("pending timeout");
             }
         };
@@ -3720,7 +3757,8 @@ public class FrontendServiceImplTest {
         TUniqueId loadId = UUIDUtil.genTUniqueId();
         new MockUp<QueryQueueManager>() {
             @Mock
-            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord) throws InterruptedException {
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs)
+                    throws InterruptedException {
                 throw new InterruptedException("interrupted while waiting");
             }
         };
@@ -3752,7 +3790,7 @@ public class FrontendServiceImplTest {
         AtomicInteger beforeCalls = new AtomicInteger();
         new MockUp<QueryQueueManager>() {
             @Mock
-            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord) {
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs) {
                 beforeCalls.incrementAndGet();
             }
         };
@@ -3779,7 +3817,8 @@ public class FrontendServiceImplTest {
         StreamLoadTask task = GlobalStateMgr.getCurrentState().getStreamLoadMgr().getSyncSteamLoadTaskByTxnId(txnId);
         new MockUp<QueryQueueManager>() {
             @Mock
-            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord) throws StarRocksException {
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs)
+                    throws StarRocksException {
                 GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
                         .abortTransaction(db.getId(), txnId, "aborted during maybeWait");
             }
@@ -3808,7 +3847,7 @@ public class FrontendServiceImplTest {
         AtomicInteger maybeWaitCalls = new AtomicInteger();
         new MockUp<QueryQueueManager>() {
             @Mock
-            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord) {
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs) {
                 maybeWaitCalls.incrementAndGet();
             }
         };
