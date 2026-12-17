@@ -96,7 +96,14 @@ public class CNGroupLoadSyncDaemon extends FrontendDaemon {
         setInterval(normalizeIntervalMs(Config.warehouse_cngroup_load_sync_interval_ms));
 
         GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
-        if (globalStateMgr == null || globalStateMgr.isLeader()) {
+        if (globalStateMgr == null) {
+            return;
+        }
+        if (globalStateMgr.isLeader()) {
+            if (latestSnapshot.getFetchedAtMs() > 0L) {
+                latestSnapshot = CNGroupLoadSnapshot.empty();
+            }
+            unfetchedSinceMs = clockMs.getAsLong();
             return;
         }
 
@@ -111,19 +118,19 @@ public class CNGroupLoadSyncDaemon extends FrontendDaemon {
 
         TGetWarehousesRequest request = new TGetWarehousesRequest().setCngroup_loads_only(true);
         try {
+            long fetchStartMs = clockMs.getAsLong();
             TGetWarehousesResponse response = fetcher.fetch(request);
-            long nowMs = clockMs.getAsLong();
             if (response != null
                     && response.isSetStatus()
                     && response.getStatus() != null
                     && response.getStatus().getStatus_code() == TStatusCode.OK) {
-                latestSnapshot = CNGroupLoadSnapshot.fromResponse(response, nowMs);
+                latestSnapshot = CNGroupLoadSnapshot.fromResponse(response, fetchStartMs);
                 lastWarnLogMs = -1L;
             } else {
                 String statusSummary = (response == null || response.getStatus() == null)
                         ? "null"
                         : String.valueOf(response.getStatus().getStatus_code());
-                logFetchFailure(nowMs, "non-OK response status=" + statusSummary, null);
+                logFetchFailure(clockMs.getAsLong(), "non-OK response status=" + statusSummary, null);
             }
         } catch (Exception e) {
             logFetchFailure(clockMs.getAsLong(), e.getMessage(), e);

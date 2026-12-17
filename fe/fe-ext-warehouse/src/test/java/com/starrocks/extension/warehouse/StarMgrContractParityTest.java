@@ -209,8 +209,9 @@ public class StarMgrContractParityTest {
     public void testMultiWorkerGroupShardPlacementIsolationAndScaleToZero() throws Exception {
         StarletAgentFactory.AgentType prevAgentType = StarletAgentFactory.AGENT_TYPE;
         StarletAgentFactory.AGENT_TYPE = StarletAgentFactory.AgentType.MOCK_STARLET_AGENT;
+        StarManager starManager = null;
         try {
-            StarManager starManager = new StarManager(new InMemoryJournalSystem());
+            starManager = new StarManager(new InMemoryJournalSystem());
             starManager.becomeLeader();
             starManager.registerService("starrocks", Collections.emptyList());
             String serviceId = starManager.bootstrapService("starrocks", "multi-wg-isolation-svc");
@@ -291,7 +292,13 @@ public class StarMgrContractParityTest {
             List<ShardInfo> baseAfterRescale = starManager.getShardInfo(serviceId, shardIds, wgBase);
             assertThat(snapshotPlacementByShard(baseAfterRescale)).isEqualTo(basePlacementSnapshot);
         } finally {
-            StarletAgentFactory.AGENT_TYPE = prevAgentType;
+            try {
+                if (starManager != null) {
+                    starManager.stopBackgroundThreads();
+                }
+            } finally {
+                StarletAgentFactory.AGENT_TYPE = prevAgentType;
+            }
         }
     }
 
@@ -299,8 +306,9 @@ public class StarMgrContractParityTest {
     public void testMultiWorkerGroupLazyStickyVsBatchRegistrationSpread() throws Exception {
         StarletAgentFactory.AgentType prevAgentType = StarletAgentFactory.AGENT_TYPE;
         StarletAgentFactory.AGENT_TYPE = StarletAgentFactory.AgentType.MOCK_STARLET_AGENT;
+        StarManager starManager = null;
         try {
-            StarManager starManager = new StarManager(new InMemoryJournalSystem());
+            starManager = new StarManager(new InMemoryJournalSystem());
             starManager.becomeLeader();
             starManager.registerService("starrocks", Collections.emptyList());
             String serviceId = starManager.bootstrapService("starrocks", "multi-wg-placement-svc");
@@ -352,7 +360,13 @@ public class StarMgrContractParityTest {
                 assertThat(count).isGreaterThan(0);
             }
         } finally {
-            StarletAgentFactory.AGENT_TYPE = prevAgentType;
+            try {
+                if (starManager != null) {
+                    starManager.stopBackgroundThreads();
+                }
+            } finally {
+                StarletAgentFactory.AGENT_TYPE = prevAgentType;
+            }
         }
     }
 
