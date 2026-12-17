@@ -116,6 +116,11 @@ public class QueryQueueManager {
                 }
 
                 Future<LogicalSlot> slotFuture = slotProvider.requireSlot(slotRequirement);
+                if (coord.isSlotReleased()) {
+                    slotProvider.cancelSlotRequirement(slotRequirement);
+                    slotProvider.releaseSlot(slotRequirement);
+                    throw new StarRocksException("Cancelled");
+                }
 
                 // Wait for slot allocated.
                 try {

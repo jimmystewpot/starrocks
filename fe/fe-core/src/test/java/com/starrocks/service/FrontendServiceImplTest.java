@@ -3817,10 +3817,19 @@ public class FrontendServiceImplTest {
             impl.streamLoadPutImpl(new ConnectContext(), req);
             Assertions.assertEquals(1, maybeWaitCalls.get());
 
+            StreamLoadTask task1 = GlobalStateMgr.getCurrentState().getStreamLoadMgr()
+                    .getSyncSteamLoadTaskByTxnId(txnId1);
+            java.lang.reflect.Field coordField = StreamLoadTask.class.getDeclaredField("coord");
+            coordField.setAccessible(true);
+            Object originalCoord = coordField.get(task1);
+            Assertions.assertSame(QeProcessorImpl.INSTANCE.getCoordinator(loadId1), originalCoord);
+
             StarRocksException dupEx = assertThrows(StarRocksException.class,
                     () -> impl.streamLoadPutImpl(new ConnectContext(), req));
             Assertions.assertTrue(dupEx.getMessage().contains("duplicate stream load put request"));
             Assertions.assertEquals(1, maybeWaitCalls.get());
+            Assertions.assertSame(originalCoord, coordField.get(task1),
+                    "Duplicate pipeline streamLoadPut must not overwrite streamLoadTask.coord");
 
             // Legacy path (Config.enable_pipeline_stream_load = false) must NOT call maybeWait.
             Config.enable_pipeline_stream_load = false;

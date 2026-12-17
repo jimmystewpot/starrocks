@@ -2000,19 +2000,24 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     throw new StarRocksException("can not find stream load task by txnId " + request.getTxnId());
                 }
             }
-            streamLoadTask.setTUniqueId(request.getLoadId());
-            streamLoadTask.setCoordinator(coord);
-            if (pipelineCoord == null) {
-                streamLoadTask.markLoadingStarted();
-            }
-            try {
-                QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
-            } catch (AlreadyExistsException e) {
-                if (pipelineCoord != null) {
+            if (pipelineCoord != null) {
+                try {
+                    QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
+                } catch (AlreadyExistsException e) {
                     throw new StarRocksException("duplicate stream load put request: "
                             + DebugUtil.printId(request.getLoadId()), e);
                 }
-                LOG.info("receive duplicate stream load put request: {}", request.getLoadId());
+                streamLoadTask.setTUniqueId(request.getLoadId());
+                streamLoadTask.setCoordinator(coord);
+            } else {
+                streamLoadTask.setTUniqueId(request.getLoadId());
+                streamLoadTask.setCoordinator(coord);
+                streamLoadTask.markLoadingStarted();
+                try {
+                    QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
+                } catch (AlreadyExistsException e) {
+                    LOG.info("receive duplicate stream load put request: {}", request.getLoadId());
+                }
             }
 
             plan.query_options.setLoad_job_type(TLoadJobType.STREAM_LOAD);
