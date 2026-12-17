@@ -16,10 +16,13 @@ package com.starrocks.extension.warehouse;
 
 import com.starrocks.common.Config;
 import com.starrocks.extension.ExtensionContext;
+import com.starrocks.extension.Inject;
 import com.starrocks.extension.SRModule;
 import com.starrocks.extension.StarRocksExtension;
 import com.starrocks.persist.gson.IGsonBuilderFactory;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
+import com.starrocks.qe.scheduler.slot.ResourceUsageMonitor;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -32,6 +35,46 @@ import org.apache.logging.log4j.Logger;
 public class MultiWarehouseExtension implements StarRocksExtension {
     private static final Logger LOG = LogManager.getLogger(MultiWarehouseExtension.class);
 
+    /**
+     * DI-wired {@link MultiWarehouseManager} attaching the shared {@link CNGroupLoadSyncDaemon}
+     * to its {@link MultiWarehouseComputeResourceProvider}.
+     */
+    public static final class WiredMultiWarehouseManager extends MultiWarehouseManager {
+        @Inject
+        public WiredMultiWarehouseManager(CNGroupLoadSyncDaemon loadSyncDaemon) {
+            super();
+            if (getComputeResourceProvider() instanceof MultiWarehouseComputeResourceProvider provider) {
+                provider.setLoadSyncDaemon(loadSyncDaemon);
+            }
+        }
+    }
+
+    /**
+     * DI-wired {@link MultiWarehouseSlotManager} connecting {@code cngroup_load_sync_age_ms}
+     * to {@link CNGroupLoadSyncDaemon} and starting the daemon on non-checkpoint FE startup.
+     */
+    public static final class WiredMultiWarehouseSlotManager extends MultiWarehouseSlotManager {
+        private final CNGroupLoadSyncDaemon loadSyncDaemon;
+
+        @Inject
+        public WiredMultiWarehouseSlotManager(ResourceUsageMonitor resourceUsageMonitor,
+                                              CNGroupLoadSyncDaemon loadSyncDaemon) {
+            super(resourceUsageMonitor);
+            this.loadSyncDaemon = loadSyncDaemon;
+            if (loadSyncDaemon != null) {
+                setLoadSyncAgeMsSupplier(loadSyncDaemon::getSyncAgeMs);
+            }
+        }
+
+        @Override
+        public void doStart() {
+            super.doStart();
+            if (!GlobalStateMgr.isCheckpointThread() && loadSyncDaemon != null) {
+                loadSyncDaemon.start();
+            }
+        }
+    }
+
     @Override
     public void onLoad(ExtensionContext ctx) {
         if (!Config.enable_multi_warehouse) {
@@ -39,9 +82,11 @@ public class MultiWarehouseExtension implements StarRocksExtension {
             return;
         }
         try {
+            CNGroupLoadSyncDaemon loadSyncDaemon = new CNGroupLoadSyncDaemon();
             ctx.register(IGsonBuilderFactory.class, new MultiWarehouseGsonBuilderFactory());
-            ctx.registerConstructor(WarehouseManager.class, MultiWarehouseManager.class);
-            ctx.registerConstructor(BaseSlotManager.class, MultiWarehouseSlotManager.class);
+            ctx.register(CNGroupLoadSyncDaemon.class, loadSyncDaemon);
+            ctx.registerConstructor(WarehouseManager.class, WiredMultiWarehouseManager.class);
+            ctx.registerConstructor(BaseSlotManager.class, WiredMultiWarehouseSlotManager.class);
             LOG.info("multi-warehouse: ENABLED");
         } catch (Throwable t) {
             throw new MultiWarehouseInitError("multi-warehouse enabled but failed to register", t);
