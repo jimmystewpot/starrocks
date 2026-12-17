@@ -43,9 +43,17 @@ public final class WarehousePropertyValidator {
     public static final String PROP_QQ_MAX_QUEUED_QUERIES = "query_queue_max_queued_queries";
     public static final String PROP_QQ_PENDING_TIMEOUT_SECOND = "query_queue_pending_timeout_second";
     public static final String PROP_QQ_MEM_USED_PCT_LIMIT = "query_queue_mem_used_pct_limit";
+    public static final String PROP_QQ_CPU_USED_PERMILLE_LIMIT = "query_queue_cpu_used_permille_limit";
+    public static final String PROP_PRIORITY = "priority";
+    public static final String PROP_MIN_ROUTABLE_NODES = "min_routable_nodes";
+    public static final String PROP_AVAILABILITY_ZONE = "availability_zone";
 
     public static final String DEFAULT_SIZE = "x1";
     public static final int DEFAULT_REPLICA_NUM = 1;
+    public static final int DEFAULT_PRIORITY = 100;
+    public static final int MIN_PRIORITY = 1;
+    public static final int MAX_PRIORITY = 10000;
+    public static final int DEFAULT_MIN_ROUTABLE_NODES = 1;
 
     public static final Set<String> VALID_SIZES = Set.of(
             "x1", "x2", "x3", "x4", "x6", "x8", "x12", "x16", "x32", "x64");
@@ -58,7 +66,8 @@ public final class WarehousePropertyValidator {
             PROP_QQ_CONCURRENCY_LIMIT,
             PROP_QQ_MAX_QUEUED_QUERIES,
             PROP_QQ_PENDING_TIMEOUT_SECOND,
-            PROP_QQ_MEM_USED_PCT_LIMIT));
+            PROP_QQ_MEM_USED_PCT_LIMIT,
+            PROP_QQ_CPU_USED_PERMILLE_LIMIT));
 
     private static final String ALLOWED_ALTER_KEYS = String.join(", ", List.of(
             PROP_REPLICA_NUM,
@@ -67,7 +76,29 @@ public final class WarehousePropertyValidator {
             PROP_QQ_CONCURRENCY_LIMIT,
             PROP_QQ_MAX_QUEUED_QUERIES,
             PROP_QQ_PENDING_TIMEOUT_SECOND,
-            PROP_QQ_MEM_USED_PCT_LIMIT));
+            PROP_QQ_MEM_USED_PCT_LIMIT,
+            PROP_QQ_CPU_USED_PERMILLE_LIMIT));
+
+    private static final String ALLOWED_CNGROUP_CREATE_KEYS = String.join(", ", List.of(
+            PROP_SIZE,
+            PROP_REPLICA_NUM,
+            PROP_PRIORITY,
+            PROP_MIN_ROUTABLE_NODES,
+            PROP_QQ_CONCURRENCY_LIMIT,
+            PROP_QQ_MEM_USED_PCT_LIMIT,
+            PROP_QQ_CPU_USED_PERMILLE_LIMIT,
+            PROP_AVAILABILITY_ZONE,
+            PROP_COMMENT));
+
+    private static final String ALLOWED_CNGROUP_ALTER_KEYS = String.join(", ", List.of(
+            PROP_REPLICA_NUM,
+            PROP_PRIORITY,
+            PROP_MIN_ROUTABLE_NODES,
+            PROP_QQ_CONCURRENCY_LIMIT,
+            PROP_QQ_MEM_USED_PCT_LIMIT,
+            PROP_QQ_CPU_USED_PERMILLE_LIMIT,
+            PROP_AVAILABILITY_ZONE,
+            PROP_COMMENT));
 
     private WarehousePropertyValidator() {
     }
@@ -189,6 +220,149 @@ public final class WarehousePropertyValidator {
         return merged;
     }
 
+    /**
+     * Validates properties supplied during {@code ALTER WAREHOUSE ... ADD CNGROUP} and populates
+     * inherited/default values. The {@link #PROP_COMMENT} key is accepted and intentionally omitted
+     * from the returned map.
+     */
+    public static Map<String, String> validateCreateCNGroupProperties(Map<String, String> props,
+                                                                      Map<String, String> warehouseProps)
+            throws DdlException {
+        Map<String, String> result = new LinkedHashMap<>();
+        if (props != null) {
+            for (Map.Entry<String, String> entry : props.entrySet()) {
+                String key = entry.getKey();
+                String value = entry.getValue();
+                if (key == null || value == null) {
+                    throw new DdlException("CNGroup property key and value cannot be null");
+                }
+                if (PROP_SIZE.equals(key)) {
+                    validateSize(value);
+                    result.put(PROP_SIZE, value);
+                } else if (PROP_REPLICA_NUM.equals(key)) {
+                    int replicaNum = validateReplicaNum(value);
+                    result.put(PROP_REPLICA_NUM, String.valueOf(replicaNum));
+                } else if (PROP_PRIORITY.equals(key)) {
+                    result.put(PROP_PRIORITY, String.valueOf(validatePriority(value)));
+                } else if (PROP_MIN_ROUTABLE_NODES.equals(key)) {
+                    result.put(PROP_MIN_ROUTABLE_NODES, String.valueOf(validateMinRoutableNodes(value)));
+                } else if (PROP_AVAILABILITY_ZONE.equals(key)) {
+                    result.put(PROP_AVAILABILITY_ZONE, value);
+                } else if (PROP_COMMENT.equals(key)) {
+                    // Comment is stored directly on CNGroupMeta.comment rather than in properties.
+                } else if (isCNGroupQueryQueueProperty(key)) {
+                    result.put(key, validateCNGroupQueryQueueProperty(key, value));
+                } else if (key.startsWith(PROP_SESSION_PREFIX)) {
+                    throw new DdlException("CNGroup does not support session.* property '" + key
+                            + "'. Set session properties at the warehouse level instead");
+                } else {
+                    throw new DdlException("Unknown CNGroup property '" + key
+                            + "'. Allowed properties: " + ALLOWED_CNGROUP_CREATE_KEYS);
+                }
+            }
+        }
+
+        String defaultSize = (warehouseProps != null && warehouseProps.get(PROP_SIZE) != null
+                && !warehouseProps.get(PROP_SIZE).isEmpty())
+                ? warehouseProps.get(PROP_SIZE)
+                : DEFAULT_SIZE;
+        String defaultReplicaNum = (warehouseProps != null && warehouseProps.get(PROP_REPLICA_NUM) != null
+                && !warehouseProps.get(PROP_REPLICA_NUM).isEmpty())
+                ? warehouseProps.get(PROP_REPLICA_NUM)
+                : String.valueOf(DEFAULT_REPLICA_NUM);
+
+        result.putIfAbsent(PROP_SIZE, defaultSize);
+        result.putIfAbsent(PROP_REPLICA_NUM, defaultReplicaNum);
+        result.putIfAbsent(PROP_PRIORITY, String.valueOf(DEFAULT_PRIORITY));
+        result.putIfAbsent(PROP_MIN_ROUTABLE_NODES, String.valueOf(DEFAULT_MIN_ROUTABLE_NODES));
+        return result;
+    }
+
+    /**
+     * Validates property updates supplied during {@code ALTER WAREHOUSE ... MODIFY CNGROUP SET (...)}.
+     * Empty string {@code ""} unsets mutable optional properties. Rejects {@code size} (immutable)
+     * and rejects {@code replica_num} when {@code isPrimary == true}.
+     */
+    public static Map<String, String> validateAlterCNGroupProperties(Map<String, String> current,
+                                                                     Map<String, String> updates,
+                                                                     boolean isPrimary) throws DdlException {
+        Map<String, String> merged = current == null ? new LinkedHashMap<>() : new LinkedHashMap<>(current);
+        merged.remove(PROP_COMMENT);
+        if (updates == null || updates.isEmpty()) {
+            return merged;
+        }
+
+        for (Map.Entry<String, String> entry : updates.entrySet()) {
+            String key = entry.getKey();
+            String value = entry.getValue();
+            if (key == null || value == null) {
+                throw new DdlException("CNGroup property key and value cannot be null");
+            }
+            if (PROP_SIZE.equals(key)) {
+                throw new DdlException("CNGroup property '" + PROP_SIZE
+                        + "' is immutable and cannot be altered. Mutable properties: " + ALLOWED_CNGROUP_ALTER_KEYS);
+            } else if (PROP_COMMENT.equals(key)) {
+                // Comment is stored on CNGroupMeta.comment via CNGroupMeta.withAltered.
+            } else if (PROP_REPLICA_NUM.equals(key)) {
+                if (isPrimary) {
+                    throw new DdlException("Cannot alter '" + PROP_REPLICA_NUM + "' on primary CNGroup '"
+                            + CNGroupMeta.DEFAULT_CNGROUP_NAME
+                            + "'; use ALTER WAREHOUSE <warehouse> SET (\"replica_num\" = ...) instead");
+                }
+                int replicaNum = validateReplicaNum(value);
+                merged.put(PROP_REPLICA_NUM, String.valueOf(replicaNum));
+            } else if (PROP_PRIORITY.equals(key)) {
+                if (value.isEmpty()) {
+                    merged.remove(PROP_PRIORITY);
+                } else {
+                    merged.put(PROP_PRIORITY, String.valueOf(validatePriority(value)));
+                }
+            } else if (PROP_MIN_ROUTABLE_NODES.equals(key)) {
+                if (value.isEmpty()) {
+                    merged.remove(PROP_MIN_ROUTABLE_NODES);
+                } else {
+                    merged.put(PROP_MIN_ROUTABLE_NODES, String.valueOf(validateMinRoutableNodes(value)));
+                }
+            } else if (PROP_AVAILABILITY_ZONE.equals(key)) {
+                if (value.isEmpty()) {
+                    merged.remove(PROP_AVAILABILITY_ZONE);
+                } else {
+                    merged.put(PROP_AVAILABILITY_ZONE, value);
+                }
+            } else if (isCNGroupQueryQueueProperty(key)) {
+                if (value.isEmpty()) {
+                    merged.remove(key);
+                } else {
+                    merged.put(key, validateCNGroupQueryQueueProperty(key, value));
+                }
+            } else if (key.startsWith(PROP_SESSION_PREFIX)) {
+                throw new DdlException("CNGroup does not support session.* property '" + key
+                        + "'. Set session properties at the warehouse level instead");
+            } else {
+                throw new DdlException("Unknown or immutable CNGroup property '" + key
+                        + "'. Allowed mutable properties: " + ALLOWED_CNGROUP_ALTER_KEYS);
+            }
+        }
+        return merged;
+    }
+
+    private static int validatePriority(String value) throws DdlException {
+        int parsed = parseInt(PROP_PRIORITY, value);
+        if (parsed < MIN_PRIORITY || parsed > MAX_PRIORITY) {
+            throw new DdlException("Invalid " + PROP_PRIORITY + " " + parsed
+                    + ": must be between " + MIN_PRIORITY + " and " + MAX_PRIORITY);
+        }
+        return parsed;
+    }
+
+    private static int validateMinRoutableNodes(String value) throws DdlException {
+        int parsed = parseInt(PROP_MIN_ROUTABLE_NODES, value);
+        if (parsed < 1) {
+            throw new DdlException("Invalid " + PROP_MIN_ROUTABLE_NODES + " " + parsed + ": must be >= 1");
+        }
+        return parsed;
+    }
+
     private static void validateSize(String size) throws DdlException {
         if (!VALID_SIZES.contains(size)) {
             throw new DdlException("Invalid warehouse size '" + size
@@ -291,7 +465,14 @@ public final class WarehousePropertyValidator {
         return PROP_QQ_CONCURRENCY_LIMIT.equals(key)
                 || PROP_QQ_MAX_QUEUED_QUERIES.equals(key)
                 || PROP_QQ_PENDING_TIMEOUT_SECOND.equals(key)
-                || PROP_QQ_MEM_USED_PCT_LIMIT.equals(key);
+                || PROP_QQ_MEM_USED_PCT_LIMIT.equals(key)
+                || PROP_QQ_CPU_USED_PERMILLE_LIMIT.equals(key);
+    }
+
+    private static boolean isCNGroupQueryQueueProperty(String key) {
+        return PROP_QQ_CONCURRENCY_LIMIT.equals(key)
+                || PROP_QQ_MEM_USED_PCT_LIMIT.equals(key)
+                || PROP_QQ_CPU_USED_PERMILLE_LIMIT.equals(key);
     }
 
     private static String validateQueryQueueProperty(String key, String value) throws DdlException {
@@ -323,9 +504,49 @@ public final class WarehousePropertyValidator {
                         + "': must be in (0.0, 1.0] or 0 to disable");
             }
             return String.valueOf(parsed);
+        } else if (PROP_QQ_CPU_USED_PERMILLE_LIMIT.equals(key)) {
+            return validateCpuUsedPermilleLimit(value);
         } else {
             throw new DdlException("Unexpected query queue property: " + key);
         }
+    }
+
+    private static String validateCNGroupQueryQueueProperty(String key, String value) throws DdlException {
+        if (!Config.enable_query_queue_v2) {
+            LOG.warn("CNGroup property '{}' is set while Config.enable_query_queue_v2=false; "
+                    + "per-CNGroup query queue overrides are ignored under Query Queue V1", key);
+        }
+        if (PROP_QQ_CONCURRENCY_LIMIT.equals(key)) {
+            int parsed = parseInt(key, value);
+            if (parsed < 0) {
+                throw new DdlException("Invalid " + key + " " + parsed + ": must be >= 0");
+            }
+            return String.valueOf(parsed);
+        } else if (PROP_QQ_MEM_USED_PCT_LIMIT.equals(key)) {
+            double parsed;
+            try {
+                parsed = Double.parseDouble(value);
+            } catch (NumberFormatException e) {
+                throw new DdlException("Invalid " + key + " '" + value + "': must be a number in (0.0, 1.0]");
+            }
+            if (Double.isNaN(parsed) || Double.isInfinite(parsed) || parsed <= 0.0 || parsed > 1.0) {
+                throw new DdlException("Invalid " + key + " '" + value + "': must be in (0.0, 1.0]");
+            }
+            return String.valueOf(parsed);
+        } else if (PROP_QQ_CPU_USED_PERMILLE_LIMIT.equals(key)) {
+            return validateCpuUsedPermilleLimit(value);
+        } else {
+            throw new DdlException("Unexpected CNGroup query queue property: " + key);
+        }
+    }
+
+    private static String validateCpuUsedPermilleLimit(String value) throws DdlException {
+        int parsed = parseInt(PROP_QQ_CPU_USED_PERMILLE_LIMIT, value);
+        if (parsed < 1 || parsed > 1000) {
+            throw new DdlException("Invalid " + PROP_QQ_CPU_USED_PERMILLE_LIMIT + " " + parsed
+                    + ": must be between 1 and 1000");
+        }
+        return String.valueOf(parsed);
     }
 
     private static int parseInt(String key, String value) throws DdlException {
