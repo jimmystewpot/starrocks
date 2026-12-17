@@ -61,10 +61,16 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
     private int numAllocatedSmallSlots = 0;
 
     private final long warehouseId;
+    private final long workerGroupId;
     private final BaseSlotManager slotManager;
 
     public SlotSelectionStrategyV2(BaseSlotManager slotManager, long warehouseId) {
+        this(slotManager, warehouseId, LogicalSlot.ABSENT_WORKER_GROUP_ID);
+    }
+
+    public SlotSelectionStrategyV2(BaseSlotManager slotManager, long warehouseId, long workerGroupId) {
         this.warehouseId = warehouseId;
+        this.workerGroupId = workerGroupId;
         this.slotManager = slotManager;
     }
 
@@ -133,7 +139,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
     private void clearMemoryGateHoldIfDrained() {
         if (requiringQueue.isEmpty()) {
             // No query is left to admit, so no report has to wake admission up until the gate holds a query again.
-            slotManager.clearHeldByMemoryGate(warehouseId);
+            slotManager.clearHeldByMemoryGate(warehouseId, workerGroupId);
         }
     }
 
@@ -145,7 +151,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         // Usage only changes with the next report, so every candidate of this batch sees the same decision; how
         // many can overshoot in one batch is bounded by the slot pool, the concurrency limit and query_mem_limit.
         final Supplier<MemoryAdmissionGate.Status> memoryGate =
-                Suppliers.memoize(() -> MemoryAdmissionGate.evaluate(warehouseId, slotManager));
+                Suppliers.memoize(() -> MemoryAdmissionGate.evaluate(warehouseId, workerGroupId, slotManager));
         // With nothing running in the warehouse the gate still admits one query. The memory of a node also holds
         // loads, compaction, caches and queries that bypass the queue, which queueing cannot release, so without
         // this a warehouse over its limit could stop admitting forever.
@@ -161,7 +167,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             }
             if (!isMemoryAvailable(memoryGate, idle, slotsToAllocate.size())) {
                 // No slot release may follow to wake admission up once usage drops, so the next report has to.
-                slotManager.onQueryHeldByMemoryGate(warehouseId);
+                slotManager.onQueryHeldByMemoryGate(warehouseId, workerGroupId);
                 break;
             }
 
@@ -182,7 +188,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             }
             if (!isMemoryAvailable(memoryGate, idle, slotsToAllocate.size())) {
                 // No slot release may follow to wake admission up once usage drops, so the next report has to.
-                slotManager.onQueryHeldByMemoryGate(warehouseId);
+                slotManager.onQueryHeldByMemoryGate(warehouseId, workerGroupId);
                 break;
             }
 
@@ -207,11 +213,12 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
         }
 
         lastUpdateOptionsTime = now;
-        QueryQueueOptions newOpts = QueryQueueOptions.createFromEnv(this.warehouseId);
+        QueryQueueOptions newOpts = QueryQueueOptions.createFromEnv(this.warehouseId, this.workerGroupId);
         if (!newOpts.equals(opts)) {
             opts = newOpts;
 
-            boolean emitCategoryGaugesAndState = (warehouseId == WarehouseManager.DEFAULT_WAREHOUSE_ID);
+            boolean emitCategoryGaugesAndState =
+                    (warehouseId == WarehouseManager.DEFAULT_WAREHOUSE_ID && workerGroupId < 0);
             if (requiringQueue instanceof WeightedRoundRobinQueue oldWrr) {
                 oldWrr.resetStateMetrics();
             }
@@ -294,16 +301,8 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
     }
 
     private boolean isQueryConcurrencyLimitAvailable(BaseSlotTracker slotTracker, int numSelectedQueriesInBatch) {
-        // if the query queue limit is not set(by default), return true
-        int queryQueueConcurrencyLimit = slotManager.getQueryQueueConcurrencyLimit(warehouseId);
-        if (queryQueueConcurrencyLimit <= 0) {
-            return true;
-        }
-        // getCurrentCurrency() counts the queries the tracker has already allocated, and the tracker is only
-        // updated after peakSlotsToAllocate returns. Without adding the queries picked earlier in this same
-        // batch, the check compares against a value that stays constant for the whole loop, so the limit
-        // stops being an upper bound. DefaultSlotSelectionStrategy already accounts for the batch this way.
-        return slotTracker.getCurrentCurrency() + numSelectedQueriesInBatch < queryQueueConcurrencyLimit;
+        return slotManager.isQueryConcurrencyLimitAvailable(
+                warehouseId, workerGroupId, slotTracker, numSelectedQueriesInBatch);
     }
 
     private static boolean isMemoryAvailable(Supplier<MemoryAdmissionGate.Status> memoryGate, boolean idle,
