@@ -14,6 +14,8 @@
 
 package com.starrocks.qe.scheduler.slot;
 
+import java.util.function.Predicate;
+
 /**
  * The algorithm/queue for slot schedule
  */
@@ -32,5 +34,9 @@ interface SlotScheduleAlgorithm {
     SlotSelectionStrategyV2.SlotContext poll();
 
     SlotSelectionStrategyV2.SlotContext peak();
+
+    SlotSelectionStrategyV2.SlotContext poll(Predicate<SlotSelectionStrategyV2.SlotContext> predicate);
+
+    SlotSelectionStrategyV2.SlotContext peak(Predicate<SlotSelectionStrategyV2.SlotContext> predicate);
 
 }

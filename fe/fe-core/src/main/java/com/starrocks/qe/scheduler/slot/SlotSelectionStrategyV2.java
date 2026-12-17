@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * The slot resource is divided into small extra slots and normal slots.
@@ -420,9 +421,128 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
             return slotContext;
         }
 
+        @Override
+        public SlotContext peak(Predicate<SlotContext> predicate) {
+            if (size == 0) {
+                return null;
+            }
+            if (nextSlotToPeak != null && predicate.test(nextSlotToPeak)) {
+                return nextSlotToPeak;
+            }
+
+            SlotContext[] eligibleHeads = new SlotContext[subQueues.length];
+            boolean hasEligible = false;
+            for (int i = 0; i < subQueues.length; i++) {
+                eligibleHeads[i] = subQueues[i].peak(predicate);
+                if (eligibleHeads[i] != null) {
+                    hasEligible = true;
+                }
+            }
+            if (!hasEligible) {
+                return null;
+            }
+
+            if (nextSlotToPeak != null) {
+                int peakQueueIndex = nextSlotToPeak.getSubQueueIndex();
+                if (eligibleHeads[peakQueueIndex] != null) {
+                    return eligibleHeads[peakQueueIndex];
+                }
+                return eligibleHeads[selectBestEligibleSubQueue(eligibleHeads)];
+            }
+
+            int normalQueueIndex = simulateNextSubQueueIndex();
+            SlotContext normalHead = subQueues[normalQueueIndex].peak();
+            if (predicate.test(normalHead)) {
+                return peak();
+            }
+            if (eligibleHeads[normalQueueIndex] != null) {
+                return eligibleHeads[normalQueueIndex];
+            }
+            return eligibleHeads[selectBestEligibleSubQueue(eligibleHeads)];
+        }
+
+        @Override
+        public SlotContext poll(Predicate<SlotContext> predicate) {
+            SlotContext slotContext = peak(predicate);
+            if (slotContext == null) {
+                return null;
+            }
+            boolean wasNextSlotToPeak = slotContext == nextSlotToPeak;
+            remove(slotContext);
+            if (!wasNextSlotToPeak) {
+                advanceStateForSubQueue(slotContext.getSubQueueIndex());
+            }
+            return slotContext;
+        }
+
         @VisibleForTesting
         SlotSubQueue[] getSubQueues() {
             return subQueues;
+        }
+
+        private int selectBestEligibleSubQueue(SlotContext[] eligibleHeads) {
+            int bestIndex = -1;
+            int bestScore = Integer.MIN_VALUE;
+            for (int i = 0; i < subQueues.length; i++) {
+                if (eligibleHeads[i] == null) {
+                    continue;
+                }
+                int score = subQueues[i].state + subQueues[i].weight;
+                if (bestIndex == -1 || score > bestScore) {
+                    bestIndex = i;
+                    bestScore = score;
+                }
+            }
+            return bestIndex;
+        }
+
+        private void advanceStateForSubQueue(int queueIndex) {
+            for (SlotSubQueue queue : subQueues) {
+                queue.incrState(queue.weight);
+            }
+            subQueues[queueIndex].incrState(-totalWeight);
+            normalizeStates();
+        }
+
+        private void normalizeStates() {
+            final int minState = Arrays.stream(subQueues).mapToInt(queue -> queue.state).min().getAsInt();
+            if (minState > 1000) {
+                for (SlotSubQueue queue : subQueues) {
+                    queue.incrState(-minState);
+                }
+            }
+        }
+
+        private int simulateNextSubQueueIndex() {
+            int[] simStates = new int[subQueues.length];
+            for (int i = 0; i < subQueues.length; i++) {
+                simStates[i] = subQueues[i].state;
+            }
+            int maxQueueIndex;
+            while (true) {
+                maxQueueIndex = 0;
+                for (int i = 0; i < subQueues.length; i++) {
+                    simStates[i] += subQueues[i].weight;
+                    if (simStates[i] > simStates[maxQueueIndex]) {
+                        maxQueueIndex = i;
+                    }
+                }
+                simStates[maxQueueIndex] -= totalWeight;
+                if (!subQueues[maxQueueIndex].isEmpty()) {
+                    break;
+                }
+
+                final int selectTimes = calculateContinuousSelectTimesForQueue(maxQueueIndex, simStates);
+                if (selectTimes > 0) {
+                    simStates[maxQueueIndex] -= (totalWeight - subQueues[maxQueueIndex].weight) * selectTimes;
+                    for (int i = 0; i < subQueues.length; i++) {
+                        if (i != maxQueueIndex) {
+                            simStates[i] += subQueues[i].weight * selectTimes;
+                        }
+                    }
+                }
+            }
+            return maxQueueIndex;
         }
 
         private int nextSubQueueIndex() {
@@ -465,12 +585,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
                 }
             }
 
-            final int minState = Arrays.stream(subQueues).mapToInt(queue -> queue.state).min().getAsInt();
-            if (minState > 1000) {
-                for (SlotSubQueue queue : subQueues) {
-                    queue.incrState(-minState);
-                }
-            }
+            normalizeStates();
 
             return maxQueueIndex;
         }
@@ -482,7 +597,12 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
          * @return The times of selecting the queue with the given index continuously.
          */
         private int calculateContinuousSelectTimesForQueue(int queueIndex) {
+            return calculateContinuousSelectTimesForQueue(queueIndex, null);
+        }
+
+        private int calculateContinuousSelectTimesForQueue(int queueIndex, int[] states) {
             SlotSubQueue selectQueue = subQueues[queueIndex];
+            int selectState = states == null ? selectQueue.state : states[queueIndex];
             int minSelectTimes = Integer.MAX_VALUE;
             for (int i = 0; i < subQueues.length; i++) {
                 if (i == queueIndex) {
@@ -490,6 +610,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
                 }
 
                 SlotSubQueue queue = subQueues[i];
+                int queueState = states == null ? queue.state : states[i];
 
                 // The queue_s is in a higher priority than queue_i, until `state_i + weight_i >= state_s + weight_s`,
                 // that is `deltaState >= deltaWeight`.
@@ -501,7 +622,7 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
                 // Thus, the times of peaking queue_s before queue_i is `deltaWeight - deltaState / (totalWeight -
                 // deltaWeight)`.
                 int deltaWeight = selectQueue.weight - queue.weight;
-                int deltaState = queue.state - selectQueue.state;
+                int deltaState = queueState - selectState;
                 int incrStatePerTime = totalWeight - deltaWeight;
 
                 if (deltaState >= deltaWeight) {
@@ -570,6 +691,20 @@ public class SlotSelectionStrategyV2 implements SlotSelectionStrategy {
 
             public SlotContext peak() {
                 return slots.values().iterator().next();
+            }
+
+            public SlotContext peak(Predicate<SlotContext> predicate) {
+                for (SlotContext context : slots.values()) {
+                    if (predicate.test(context)) {
+                        return context;
+                    }
+                }
+                return null;
+            }
+
+            @VisibleForTesting
+            public int getState() {
+                return state;
             }
 
             public long getSkipTimes() {

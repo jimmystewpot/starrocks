@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -365,8 +366,12 @@ public class SlotSelectionStrategyV2Test {
     }
 
     private static LogicalSlot generateSlot(int numSlots) {
+        return generateSlot(numSlots, LogicalSlot.ABSENT_GROUP_ID);
+    }
+
+    private static LogicalSlot generateSlot(int numSlots, long groupId) {
         return new LogicalSlot(UUIDUtil.genTUniqueId(), "fe", WarehouseManager.DEFAULT_WAREHOUSE_ID,
-                LogicalSlot.ABSENT_GROUP_ID, numSlots, 0, 0, 0, 0, 0);
+                groupId, numSlots, 0, 0, 0, 0, 0);
     }
 
     @Test
@@ -865,5 +870,79 @@ public class SlotSelectionStrategyV2Test {
         } finally {
             GlobalVariable.setQueryQueueMemUsedPctLimit(prevLimit);
         }
+    }
+
+    @Test
+    public void testWeightedRoundRobinQueuePredicatePeakAndPoll() {
+        final long g1 = 101L;
+        final long g2 = 102L;
+        SlotSelectionStrategyV2.WeightedRoundRobinQueue queue =
+                new SlotSelectionStrategyV2.WeightedRoundRobinQueue(128, 1);
+
+        SlotSelectionStrategyV2.SlotContext g1Slot1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g1));
+        SlotSelectionStrategyV2.SlotContext g1Slot2 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g1));
+        SlotSelectionStrategyV2.SlotContext g2Slot1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g2));
+
+        queue.add(g1Slot1);
+        queue.add(g1Slot2);
+        queue.add(g2Slot1);
+
+        Predicate<SlotSelectionStrategyV2.SlotContext> notG1 = ctx -> ctx.getSlot().getGroupId() != g1;
+
+        assertThat(queue.peak(notG1)).isSameAs(g2Slot1);
+        assertThat(queue.poll(notG1)).isSameAs(g2Slot1);
+        assertThat(queue.size()).isEqualTo(2);
+
+        // When predicate matches nothing across all sub-queues, peak(predicate) must return null
+        // without mutating any sub-queue's state or skipTimes.
+        SlotSelectionStrategyV2.WeightedRoundRobinQueue.SlotSubQueue[] subQueues = queue.getSubQueues();
+        int[] statesBefore = new int[subQueues.length];
+        long[] skipTimesBefore = new long[subQueues.length];
+        for (int i = 0; i < subQueues.length; i++) {
+            statesBefore[i] = subQueues[i].getState();
+            skipTimesBefore[i] = subQueues[i].getSkipTimes();
+        }
+
+        assertThat(queue.peak(notG1)).isNull();
+        assertThat(queue.poll(notG1)).isNull();
+        for (int i = 0; i < subQueues.length; i++) {
+            assertThat(subQueues[i].getState()).isEqualTo(statesBefore[i]);
+            assertThat(subQueues[i].getSkipTimes()).isEqualTo(skipTimesBefore[i]);
+        }
+
+        // Remaining G1 slots must stay in exact FIFO order (g1Slot1 ahead of g1Slot2).
+        assertThat(queue.poll()).isSameAs(g1Slot1);
+        assertThat(queue.poll()).isSameAs(g1Slot2);
+        assertThat(queue.isEmpty()).isTrue();
+    }
+
+    @Test
+    public void testShortJobFirstAlgoPredicatePeakAndPoll() {
+        final long g1 = 101L;
+        final long g2 = 102L;
+        ShortJobFirstAlgo algo = new ShortJobFirstAlgo();
+
+        SlotSelectionStrategyV2.SlotContext smallG1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(2, g1));
+        SlotSelectionStrategyV2.SlotContext mediumG2 = new SlotSelectionStrategyV2.SlotContext(generateSlot(4, g2));
+        SlotSelectionStrategyV2.SlotContext largeG1 = new SlotSelectionStrategyV2.SlotContext(generateSlot(8, g1));
+
+        algo.add(smallG1);
+        algo.add(mediumG2);
+        algo.add(largeG1);
+
+        Predicate<SlotSelectionStrategyV2.SlotContext> notG1 = ctx -> ctx.getSlot().getGroupId() != g1;
+        Predicate<SlotSelectionStrategyV2.SlotContext> alwaysFalse = ctx -> false;
+
+        assertThat(algo.peak(notG1)).isSameAs(mediumG2);
+        assertThat(algo.poll(notG1)).isSameAs(mediumG2);
+        assertThat(algo.size()).isEqualTo(2);
+        assertThat(algo.peak()).isSameAs(smallG1);
+
+        assertThat(algo.peak(alwaysFalse)).isNull();
+        assertThat(algo.poll(alwaysFalse)).isNull();
+        assertThat(algo.size()).isEqualTo(2);
+        assertThat(algo.poll()).isSameAs(smallG1);
+        assertThat(algo.poll()).isSameAs(largeG1);
+        assertThat(algo.isEmpty()).isTrue();
     }
 }
