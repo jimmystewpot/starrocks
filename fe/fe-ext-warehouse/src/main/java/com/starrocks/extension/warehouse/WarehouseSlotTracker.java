@@ -622,6 +622,11 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
             return false;
         }
         if (!multiGroupMode) {
+            if (slot.getWorkerGroupId() >= 0L
+                    && primaryWorkerGroupId >= 0L
+                    && slot.getWorkerGroupId() != primaryWorkerGroupId) {
+                return rejectMissingCNGroup(slot, slot.getWorkerGroupId());
+            }
             boolean existed = slots.containsKey(slot.getSlotId());
             boolean accepted = super.requireSlot(slot);
             if (accepted && !existed && pendingSlots.containsKey(slot.getSlotId())) {
@@ -633,14 +638,7 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
         long targetWgId = slot.getWorkerGroupId() >= 0L ? slot.getWorkerGroupId() : primaryWorkerGroupId;
         CNGroupSlotTracker child = cnGroupTrackers.get(targetWgId);
         if (child == null) {
-            if (slotManager.isOnRequestWorker()) {
-                String errMsg = "CNGroup with workerGroupId " + targetWgId
-                        + " does not exist or has been dropped in warehouse '" + getWarehouseName() + "'";
-                rejectedSlotsOnWorker.put(slot.getSlotId(), slot);
-                slotManager.recordPendingRejectionOnWorker(slot, errMsg);
-                return true;
-            }
-            return false;
+            return rejectMissingCNGroup(slot, targetWgId);
         }
         // Disabled CNGroups still accept already-routed slots to drain cleanly.
         boolean accepted = child.requireSlot(slot);
@@ -649,6 +647,17 @@ public class WarehouseSlotTracker extends BaseSlotTracker {
             publishAggregateSnapshot();
         }
         return accepted;
+    }
+
+    private boolean rejectMissingCNGroup(LogicalSlot slot, long workerGroupId) {
+        if (slotManager.isOnRequestWorker()) {
+            String errMsg = "CNGroup with workerGroupId " + workerGroupId
+                    + " does not exist or has been dropped in warehouse '" + getWarehouseName() + "'";
+            rejectedSlotsOnWorker.put(slot.getSlotId(), slot);
+            slotManager.recordPendingRejectionOnWorker(slot, errMsg);
+            return true;
+        }
+        return false;
     }
 
     @Override

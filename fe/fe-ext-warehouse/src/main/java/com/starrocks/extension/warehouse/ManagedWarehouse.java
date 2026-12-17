@@ -416,12 +416,13 @@ public class ManagedWarehouse extends Warehouse {
             checkNoActiveSlotsForCNGroup(node, cg, slotManager);
         }
 
-        // Condition 3: Every alive CN in (warehouseId, workerGroupId) has fresh resource usage and 0 running queries.
+        // Condition 3: Every alive, available CN in (warehouseId, workerGroupId) has fresh resource usage
+        // and 0 running queries.
         SystemInfoService infoService = getSystemInfoService(gsm);
         boolean checkedTargetNode = false;
         if (infoService != null) {
             for (ComputeNode cn : getWarehouseComputeNodes(infoService)) {
-                if (cn.getWorkerGroupId() != cg.getWorkerGroupId() || !cn.isAlive()) {
+                if (cn.getWorkerGroupId() != cg.getWorkerGroupId() || !cn.isAlive() || !cn.isAvailable()) {
                     continue;
                 }
                 if (cn.getId() == node.getId()) {

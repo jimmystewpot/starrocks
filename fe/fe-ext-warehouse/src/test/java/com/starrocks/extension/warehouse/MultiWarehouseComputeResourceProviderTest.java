@@ -727,6 +727,36 @@ public class MultiWarehouseComputeResourceProviderTest {
     }
 
     @Test
+    public void testInvalidateWarehouseRemovesRoutingState() throws StarRocksException {
+        long burstId = 101L;
+        long burstWg = 2002L;
+        ManagedWarehouse multiWh = createWarehouse(WH_ID, "wh_inval", CN_GROUP_ID, WG_ID, WarehouseState.RUNNING)
+                .withAddedCNGroup(new CNGroupMeta(burstId, "cg_burst_1", burstWg, true,
+                        1_700_000_002_000L, Map.of("priority", "10")), 1_700_000_002_000L);
+        warehouseManager.addWarehouse(multiWh);
+
+        ComputeNode n1 = newComputeNode(101L, "10.0.0.1", true, WH_ID, WG_ID);
+        ComputeNode n2 = newComputeNode(102L, "10.0.0.2", true, WH_ID, burstWg);
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(WG_ID)).thenReturn(List.of(101L));
+        Mockito.when(starOSAgent.getWorkersByWorkerGroup(burstWg)).thenReturn(List.of(102L));
+        Mockito.when(systemInfoService.getBackendOrComputeNode(101L)).thenReturn(n1);
+        Mockito.when(systemInfoService.getBackendOrComputeNode(102L)).thenReturn(n2);
+        Mockito.when(slotManager.getCNGroupLoadInfos(WH_ID)).thenReturn(List.of(
+                loadInfo(CN_GROUP_ID, WG_ID, 0, 0, 10, 0.1, 50, false, 0, 16),
+                loadInfo(burstId, burstWg, 0, 0, 10, 0.1, 50, false, 0, 16)));
+
+        CRAcquireContext randomCtx = CRAcquireContext.of(WH_ID, CRAcquireStrategy.RANDOM, null,
+                CRAcquireContext.Intent.READ_QUERY, null);
+        assertThat(provider.acquireComputeResource(multiWh, randomCtx)).isPresent();
+        assertThat(provider.hasRoundRobinCursorForTesting(WH_ID)).isTrue();
+        assertThat(provider.hasSelectionLockForTesting(WH_ID)).isTrue();
+
+        provider.invalidateWarehouse(WH_ID);
+        assertThat(provider.hasRoundRobinCursorForTesting(WH_ID)).isFalse();
+        assertThat(provider.hasSelectionLockForTesting(WH_ID)).isFalse();
+    }
+
+    @Test
     public void testAcquireComputeResourceMicroBenchmark16Groups200NodesP99Under1Ms() throws StarRocksException {
         Config.warehouse_compute_node_cache_ttl_ms = 60_000L;
         SystemInfoService realClusterInfo = new SystemInfoService();

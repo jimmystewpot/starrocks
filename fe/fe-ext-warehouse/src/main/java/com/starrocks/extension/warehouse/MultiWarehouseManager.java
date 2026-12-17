@@ -999,6 +999,9 @@ public class MultiWarehouseManager extends WarehouseManager {
                 provider.invalidateWorkerGroupCache(wgId);
             }
         }
+        if (computeResourceProvider instanceof MultiWarehouseComputeResourceProvider provider) {
+            provider.invalidateWarehouse(removed.getId());
+        }
         notifyListeners(listener -> listener.onDropWarehouse(removed));
     }
 
