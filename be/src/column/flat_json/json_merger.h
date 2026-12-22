@@ -61,7 +61,10 @@ private:
     // `keep_excluded`: `remain` is a copy of an object its row repeats, which keeps the excluded paths below it.
     template <bool IN_TREE>
     void _merge_json_with_remain(const JsonFlatPath* root, const vpack::Slice* remain, vpack::Builder* builder,
-                                 size_t index, bool keep_excluded = false);
+                                 size_t index, bool keep_excluded = false, size_t depth = 0);
+
+    uint32_t _next_row_stamp();
+    static void _reset_row_stamps(JsonFlatPath* root);
 
     void _merge_json(const JsonFlatPath* root, vpack::Builder* builder, size_t index);
 
@@ -82,6 +85,9 @@ private:
     std::vector<std::string> _exclude_paths;
     std::vector<std::string> _level_paths;
     bool _output_nullable = false;
+    uint32_t _row_stamp = 0;
+    vpack::Builder _row_builder;
+    std::vector<std::unique_ptr<vpack::Builder>> _temp_builders;
 };
 
 } // namespace starrocks

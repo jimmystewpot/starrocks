@@ -165,7 +165,9 @@ void merge_string(vpack::Builder* builder, const std::string_view& name, const C
     DCHECK(src->is_nullable());
     auto* nullable_column = down_cast<const NullableColumn*>(src);
     auto* col = down_cast<const BinaryColumn*>(nullable_column->data_column().get());
-    builder->addUnchecked(name.data(), name.size(), vpack::Value(col->get_slice(idx).to_string()));
+    const Slice s = col->get_slice(idx);
+    builder->addUnchecked(name.data(), name.size(),
+                          vpack::ValuePair(s.size == 0 ? "" : s.data, s.size, vpack::ValueType::String));
 }
 
 void merge_json(vpack::Builder* builder, const std::string_view& name, const Column* src, size_t idx) {
@@ -248,37 +250,157 @@ const FlatJsonHashMap<LogicalType, JsonFlatMergeFunc> JSON_MERGE_FUNC {
 };
 // clang-format on
 
-MutableColumnPtr flat_column_to_json(const ColumnPtr& src, LogicalType src_type) {
-    const auto merge_func = JSON_MERGE_FUNC.at(src_type);
-    // The merge functions take a nullable source and add a keyed value to an open object. Keep the unfolded
-    // column an lvalue: the rvalue overload of wrap_if_necessary() mutates, which clones the whole source.
-    ColumnPtr unfolded = ColumnHelper::unfold_const_column(TypeDescriptor(src_type), src->size(), src);
-    ColumnPtr col = NullableColumn::wrap_if_necessary(unfolded);
-    auto json = JsonColumn::create();
-    auto nulls = NullColumn::create();
-    json->reserve(col->size());
-    nulls->reserve(col->size());
-    constexpr const char* kKey = "v";
+void merge_leaf_value(vpack::Builder* builder, const std::string_view& name, LogicalType type, const Column* src,
+                      size_t idx) {
+    switch (type) {
+    case LogicalType::TYPE_TINYINT:
+        merge_number<LogicalType::TYPE_TINYINT>(builder, name, src, idx);
+        return;
+    case LogicalType::TYPE_BIGINT:
+        merge_number<LogicalType::TYPE_BIGINT>(builder, name, src, idx);
+        return;
+    case LogicalType::TYPE_LARGEINT:
+        merge_number<LogicalType::TYPE_LARGEINT>(builder, name, src, idx);
+        return;
+    case LogicalType::TYPE_DOUBLE:
+        merge_number<LogicalType::TYPE_DOUBLE>(builder, name, src, idx);
+        return;
+    case LogicalType::TYPE_VARCHAR:
+        merge_string(builder, name, src, idx);
+        return;
+    case LogicalType::TYPE_JSON:
+        merge_json(builder, name, src, idx);
+        return;
+    default:
+        LOG_EVERY_N(WARNING, 100) << "no flat json merge function for leaf type " << type_to_string(type)
+                                  << " (path: " << name << "), the value is returned as JSON null";
+        builder->addUnchecked(name.data(), name.size(), vpack::Value(vpack::ValueType::Null));
+        return;
+    }
+}
+
+namespace {
+
+template <LogicalType TYPE>
+void append_numeric_column_to_json(const Column* data_col, const NullColumn* null_col, bool has_null, size_t num_rows,
+                                   JsonColumn* json, NullColumn* nulls) {
+    const auto* col = down_cast<const RunTimeColumnType<TYPE>*>(data_col);
+    const auto* data = col->immutable_data().data();
+    const auto* null_data = null_col->immutable_data().data();
     vpack::Builder builder;
-    for (size_t row = 0; row < col->size(); row++) {
-        if (col->is_null(row)) {
+    for (size_t row = 0; row < num_rows; row++) {
+        if (has_null && null_data[row]) {
             json->append_default();
             nulls->append(1);
             continue;
         }
         builder.clear();
-        builder.openObject();
-        merge_func(&builder, kKey, col.get(), row);
-        builder.close();
-        json->append(JsonValue(builder.slice().get(kKey)));
+        if constexpr (TYPE == LogicalType::TYPE_LARGEINT) {
+            if (data[row] < 0) {
+                builder.add(vpack::Value(static_cast<int64_t>(data[row])));
+            } else {
+                builder.add(vpack::Value(static_cast<uint64_t>(data[row])));
+            }
+        } else {
+            builder.add(vpack::Value(data[row]));
+        }
+        json->append(JsonValue(builder.slice()));
         nulls->append(0);
+    }
+}
+
+} // namespace
+
+MutableColumnPtr flat_column_to_json(const ColumnPtr& src, LogicalType src_type) {
+    DCHECK(JSON_MERGE_FUNC.contains(src_type));
+    // Keep the unfolded column an lvalue: the rvalue overload of wrap_if_necessary() mutates,
+    // which clones the whole source.
+    ColumnPtr unfolded = ColumnHelper::unfold_const_column(TypeDescriptor(src_type), src->size(), src);
+    ColumnPtr col = NullableColumn::wrap_if_necessary(unfolded);
+    const auto* nullable = down_cast<const NullableColumn*>(col.get());
+    const Column* data_col = nullable->data_column().get();
+    const NullColumn* null_col = nullable->null_column().get();
+    const bool has_null = nullable->has_null();
+    const size_t num_rows = col->size();
+
+    auto json = JsonColumn::create();
+    auto nulls = NullColumn::create();
+    json->reserve(num_rows);
+    nulls->reserve(num_rows);
+
+    switch (src_type) {
+    case LogicalType::TYPE_TINYINT:
+        append_numeric_column_to_json<LogicalType::TYPE_TINYINT>(data_col, null_col, has_null, num_rows, json.get(),
+                                                                 nulls.get());
+        break;
+    case LogicalType::TYPE_BIGINT:
+        append_numeric_column_to_json<LogicalType::TYPE_BIGINT>(data_col, null_col, has_null, num_rows, json.get(),
+                                                                nulls.get());
+        break;
+    case LogicalType::TYPE_LARGEINT:
+        append_numeric_column_to_json<LogicalType::TYPE_LARGEINT>(data_col, null_col, has_null, num_rows, json.get(),
+                                                                  nulls.get());
+        break;
+    case LogicalType::TYPE_DOUBLE:
+        append_numeric_column_to_json<LogicalType::TYPE_DOUBLE>(data_col, null_col, has_null, num_rows, json.get(),
+                                                                nulls.get());
+        break;
+    case LogicalType::TYPE_VARCHAR: {
+        const auto* bin = down_cast<const BinaryColumn*>(data_col);
+        const auto* null_data = null_col->immutable_data().data();
+        vpack::Builder builder;
+        for (size_t row = 0; row < num_rows; row++) {
+            if (has_null && null_data[row]) {
+                json->append_default();
+                nulls->append(1);
+                continue;
+            }
+            builder.clear();
+            const Slice s = bin->get_slice(row);
+            builder.add(vpack::ValuePair(s.size == 0 ? "" : s.data, s.size, vpack::ValueType::String));
+            json->append(JsonValue(builder.slice()));
+            nulls->append(0);
+        }
+        break;
+    }
+    case LogicalType::TYPE_JSON: {
+        const auto* jcol = down_cast<const JsonColumn*>(data_col);
+        const auto* null_data = null_col->immutable_data().data();
+        for (size_t row = 0; row < num_rows; row++) {
+            if (has_null && null_data[row]) {
+                json->append_default();
+                nulls->append(1);
+                continue;
+            }
+            json->append(jcol->get_object(row));
+            nulls->append(0);
+        }
+        break;
+    }
+    default:
+        DCHECK(false) << "unsupported flat_column_to_json type: " << type_to_string(src_type);
+        break;
     }
     return NullableColumn::create(std::move(json), std::move(nulls));
 }
 
 uint8_t get_compatibility_type(vpack::ValueType type1, uint8_t type2) {
-    auto iter = JSON_TYPE_BITS.find(type1);
-    return iter != JSON_TYPE_BITS.end() ? type2 & iter->second : JSON_BASE_TYPE_BITS;
+    switch (type1) {
+    case vpack::ValueType::None:
+        return type2 & 31;
+    case vpack::ValueType::SmallInt:
+        return type2 & 15;
+    case vpack::ValueType::Int:
+        return type2 & 7;
+    case vpack::ValueType::UInt:
+        return type2 & 3;
+    case vpack::ValueType::Double:
+        return type2 & 1;
+    case vpack::ValueType::String:
+        return type2 & 16;
+    default:
+        return JSON_BASE_TYPE_BITS;
+    }
 }
 
 void JsonValueStats::update(const Column& column) {

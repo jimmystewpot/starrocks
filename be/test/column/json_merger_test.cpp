@@ -22,7 +22,9 @@
 #include <vector>
 
 #include "column/binary_column.h"
+#include "column/const_column.h"
 #include "column/fixed_length_column.h"
+#include "column/flat_json/flat_json_internal.h"
 #include "column/flat_json/json_flattener.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
@@ -469,6 +471,132 @@ TEST(JsonMergerTest, UnmappedLeafTypeDegradesToNullInsteadOfCrashing) {
 
     ASSERT_EQ(1, result->size());
     EXPECT_EQ(JsonValue::parse(R"({"k": 7, "s": null})").value(), *result->get(0).get_json());
+}
+
+TEST(JsonMergerTest, MergeStringsAndNestedRemainAcrossMultipleRows) {
+    // Exercises zero-copy string merge (empty, short, long UTF-8 with escapes),
+    // multi-row reused Builder, nested remain objects, and row-stamp tracking.
+    const std::string long_str = std::string(150, 'x') + "\"quoted\"\\slash\xc3\xa9";
+    std::vector<std::string> docs = {
+            R"({"s":"","o":{"a":1,"r1":"v1"},"extra":"e0"})",
+            R"({"s":"short","o":{"a":2},"extra2":42})",
+            std::string(R"({"s":")") + std::string(150, 'x') + R"(\"quoted\"\\slash)" + "\xc3\xa9" +
+                    R"(","o":{"a":3,"r2":{"deep":"d"}},"rare":true})",
+            R"({"o":{},"only_remain":99})",
+            R"({"s":"after_empty","o":{"a":5,"r1":"v5"}})",
+    };
+
+    auto input = JsonColumn::create();
+    for (const auto& d : docs) {
+        input->append(JsonValue::parse(d).value());
+    }
+
+    JsonFlattener flattener({"s", "o.a"}, {TYPE_VARCHAR, TYPE_BIGINT}, true);
+    flattener.flatten(input.get());
+    Columns flat;
+    for (auto& col : flattener.mutable_result()) {
+        flat.emplace_back(std::move(col));
+    }
+    EXPECT_EQ(long_str, flat[0]->get(2).get_slice().to_string());
+
+    JsonMerger merger({"s", "o.a"}, {TYPE_VARCHAR, TYPE_BIGINT}, true);
+    auto merged = merger.merge(flat);
+    ASSERT_EQ(docs.size(), merged->size());
+    for (size_t i = 0; i < docs.size(); ++i) {
+        EXPECT_EQ(*input->get_object(i), *merged->get(i).get_json()) << "row=" << i;
+    }
+
+    // Sub-object merge on nested "o" across multiple rows.
+    JsonMerger sub_merger({"s", "o.a"}, {TYPE_VARCHAR, TYPE_BIGINT}, true);
+    sub_merger.set_root_path("o");
+    sub_merger.set_output_nullable(true);
+    auto sub_merged = sub_merger.merge(flat);
+    ASSERT_EQ(docs.size(), sub_merged->size());
+    for (size_t i = 0; i < docs.size(); ++i) {
+        ASSERT_FALSE(sub_merged->is_null(i)) << "row=" << i;
+        auto expected = JsonValue(input->get_object(i)->to_vslice().get("o"));
+        EXPECT_EQ(expected, *sub_merged->get(i).get_json()) << "row=" << i;
+    }
+}
+
+TEST(JsonMergerTest, FlatColumnToJsonCoversAllFlatTypesAndNulls) {
+    // VARCHAR: empty string, JSON-looking string (must stay a JSON string, NOT parsed!), long string, NULL
+    {
+        auto col = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        col->append_datum(Datum(Slice("")));
+        col->append_datum(Datum(Slice("[1,2]")));
+        col->append_nulls(1);
+        std::string long_val(200, 'a');
+        col->append_datum(Datum(Slice(long_val)));
+
+        auto out = flat_json::flat_column_to_json(col, TYPE_VARCHAR);
+        ASSERT_EQ(4, out->size());
+        EXPECT_FALSE(out->is_null(0));
+        EXPECT_EQ(R"("")", out->get(0).get_json()->to_string().value());
+        EXPECT_FALSE(out->is_null(1));
+        EXPECT_EQ(R"("[1,2]")", out->get(1).get_json()->to_string().value());
+        EXPECT_TRUE(out->is_null(2));
+        EXPECT_FALSE(out->is_null(3));
+        EXPECT_EQ(std::string("\"") + long_val + "\"", out->get(3).get_json()->to_string().value());
+    }
+    // LARGEINT: negative, positive, > INT64_MAX, NULL
+    {
+        auto col = NullableColumn::create(Int128Column::create(), NullColumn::create());
+        col->append_datum(Datum(int128_t{-42}));
+        col->append_datum(Datum(int128_t{12345}));
+        int128_t big_u64 = static_cast<int128_t>(std::numeric_limits<uint64_t>::max());
+        col->append_datum(Datum(big_u64));
+        col->append_nulls(1);
+
+        auto out = flat_json::flat_column_to_json(col, TYPE_LARGEINT);
+        ASSERT_EQ(4, out->size());
+        EXPECT_EQ("-42", out->get(0).get_json()->to_string().value());
+        EXPECT_EQ("12345", out->get(1).get_json()->to_string().value());
+        EXPECT_EQ(std::to_string(std::numeric_limits<uint64_t>::max()), out->get(2).get_json()->to_string().value());
+        EXPECT_TRUE(out->is_null(3));
+    }
+    // BIGINT, DOUBLE, TINYINT, JSON
+    {
+        auto bcol = NullableColumn::create(Int64Column::create(), NullColumn::create());
+        bcol->append_datum(Datum(int64_t{-999999999999LL}));
+        auto bout = flat_json::flat_column_to_json(bcol, TYPE_BIGINT);
+        EXPECT_EQ("-999999999999", bout->get(0).get_json()->to_string().value());
+
+        auto dcol = NullableColumn::create(DoubleColumn::create(), NullColumn::create());
+        dcol->append_datum(Datum(double{3.25}));
+        auto dout = flat_json::flat_column_to_json(dcol, TYPE_DOUBLE);
+        EXPECT_EQ("3.25", dout->get(0).get_json()->to_string().value());
+
+        auto tcol = NullableColumn::create(Int8Column::create(), NullColumn::create());
+        tcol->append_datum(Datum(int8_t{7}));
+        auto tout = flat_json::flat_column_to_json(tcol, TYPE_TINYINT);
+        EXPECT_EQ("7", tout->get(0).get_json()->to_string().value());
+
+        auto jcol = NullableColumn::create(JsonColumn::create(), NullColumn::create());
+        auto jv = JsonValue::parse(R"({"x":[1,2]})").value();
+        jcol->append_datum(Datum(&jv));
+        auto jout = flat_json::flat_column_to_json(jcol, TYPE_JSON);
+        EXPECT_EQ(JsonValue::parse(R"({"x":[1,2]})").value(), *jout->get(0).get_json());
+    }
+    // ConstColumn input
+    {
+        auto data = BinaryColumn::create();
+        data->append_datum(Datum(Slice("const_val")));
+        auto const_col = ConstColumn::create(std::move(data), 3);
+        auto out = flat_json::flat_column_to_json(const_col, TYPE_VARCHAR);
+        ASSERT_EQ(3, out->size());
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_FALSE(out->is_null(i));
+            EXPECT_EQ(R"("const_val")", out->get(i).get_json()->to_string().value());
+        }
+    }
+}
+
+TEST(JsonMergerTest, FlatJsonIsBaseTypeMatchesLegacySet) {
+    for (int v = 0; v <= 255; ++v) {
+        auto vt = static_cast<vpack::ValueType>(v);
+        EXPECT_EQ(flat_json::JSON_BASE_TYPE.contains(vt), flat_json::is_base_type(vt)) << "vt=" << v;
+    }
 }
 
 } // namespace starrocks

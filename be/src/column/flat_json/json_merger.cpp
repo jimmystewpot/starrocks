@@ -70,14 +70,7 @@ phmap::flat_hash_set<std::string_view> repeated_keys(const vpack::Slice& obj) {
 // losing it (merge_json down_casts its column, so a mismatched type there is undefined behaviour).
 void merge_leaf_or_null(vpack::Builder* builder, const std::string_view& name, LogicalType type, const Column* src,
                         size_t idx) {
-    auto it = flat_json::JSON_MERGE_FUNC.find(type);
-    if (it != flat_json::JSON_MERGE_FUNC.end()) {
-        it->second(builder, name, src, idx);
-        return;
-    }
-    LOG_EVERY_N(WARNING, 100) << "no flat json merge function for leaf type " << type_to_string(type)
-                              << " (path: " << name << "), the value is returned as JSON null";
-    builder->addUnchecked(name.data(), name.size(), vpack::Value(vpack::ValueType::Null));
+    flat_json::merge_leaf_value(builder, name, type, src, idx);
 }
 
 } // namespace
@@ -179,6 +172,21 @@ ColumnPtr JsonMerger::merge(const Columns& columns) {
     }
 }
 
+void JsonMerger::_reset_row_stamps(JsonFlatPath* root) {
+    root->last_row = 0;
+    for (auto& [_, child] : root->children) {
+        _reset_row_stamps(child.get());
+    }
+}
+
+uint32_t JsonMerger::_next_row_stamp() {
+    if (UNLIKELY(++_row_stamp == 0)) {
+        _reset_row_stamps(_src_root.get());
+        _row_stamp = 1;
+    }
+    return _row_stamp;
+}
+
 void JsonMerger::_merge_impl(size_t rows, JsonColumn& json_result, NullColumn& null_result) {
     const auto* root = _merge_root == nullptr ? _src_root.get() : _merge_root;
     if (_has_remain) {
@@ -195,11 +203,11 @@ void JsonMerger::_merge_impl(size_t rows, JsonColumn& json_result, NullColumn& n
                 vs = vs.get(vpack::StringRef(key.data(), key.size()));
             }
             if (obj->is_invalid() || (!_root_path.empty() && vs.isNone())) {
-                vpack::Builder builder;
-                builder.add(vpack::Value(vpack::ValueType::Object));
-                _merge_json(root, &builder, i);
-                builder.close();
-                auto slice = builder.slice();
+                _row_builder.clear();
+                _row_builder.add(vpack::Value(vpack::ValueType::Object));
+                _merge_json(root, &_row_builder, i);
+                _row_builder.close();
+                auto slice = _row_builder.slice();
                 json_result.append(JsonValue(slice));
                 null_result.append(slice.isEmptyObject());
             } else if (!vs.isObject()) {
@@ -211,22 +219,22 @@ void JsonMerger::_merge_impl(size_t rows, JsonColumn& json_result, NullColumn& n
                 json_result.append(JsonValue(vs));
                 null_result.append(0);
             } else {
-                vpack::Builder builder;
-                builder.add(vpack::Value(vpack::ValueType::Object));
-                _merge_json_with_remain<true>(root, &vs, &builder, i);
-                builder.close();
-                auto slice = builder.slice();
+                _row_builder.clear();
+                _row_builder.add(vpack::Value(vpack::ValueType::Object));
+                _merge_json_with_remain<true>(root, &vs, &_row_builder, i, false, 0);
+                _row_builder.close();
+                auto slice = _row_builder.slice();
                 json_result.append(JsonValue(slice));
                 null_result.append(slice.isEmptyObject() && _root_path.empty());
             }
         }
     } else {
         for (size_t i = 0; i < rows; i++) {
-            vpack::Builder builder;
-            builder.add(vpack::Value(vpack::ValueType::Object));
-            _merge_json(root, &builder, i);
-            builder.close();
-            auto json = builder.slice();
+            _row_builder.clear();
+            _row_builder.add(vpack::Value(vpack::ValueType::Object));
+            _merge_json(root, &_row_builder, i);
+            _row_builder.close();
+            auto json = _row_builder.slice();
             json_result.append(JsonValue(json));
             null_result.append(json.isEmptyObject());
         }
@@ -235,7 +243,10 @@ void JsonMerger::_merge_impl(size_t rows, JsonColumn& json_result, NullColumn& n
 
 template <bool IN_TREE>
 void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::Slice* remain, vpack::Builder* builder,
-                                         size_t index, bool keep_excluded) {
+                                         size_t index, bool keep_excluded, size_t depth) {
+    // Unique stamp for this object-level call so loop 2 can skip keys already seen in `remain` in O(1)
+    // without calling remain->hasKey() per child, even across repeated nested objects.
+    const uint32_t stamp = _next_row_stamp();
     // The keys this object repeats, collected once, on its first key at or above an excluded path.
     std::optional<phmap::flat_hash_set<std::string_view>> repeated;
     auto is_repeated = [&](std::string_view key) {
@@ -258,6 +269,7 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
             continue;
         }
         auto* child = iter->second.get();
+        child->last_row = stamp;
         if (child->op == JsonFlatPath::OP_EXCLUDE) {
             // An excluded path moves to a sub-column, which holds a single value (JsonFlattener takes the one a
             // read of the whole JSON finds). Keep every copy of a repeated key here instead, and the path in every
@@ -271,9 +283,9 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
         if (v.isObject()) {
             const bool keep = keep_excluded || (_above_excluded.contains(child) && is_repeated(k));
             if (child->op == JsonFlatPath::OP_IGNORE) {
-                _merge_json_with_remain<false>(child, &v, builder, index, keep);
+                _merge_json_with_remain<false>(child, &v, builder, index, keep, depth + 1);
             } else if (child->op == JsonFlatPath::OP_ROOT) {
-                _merge_json_with_remain<true>(child, &v, builder, index, keep);
+                _merge_json_with_remain<true>(child, &v, builder, index, keep, depth + 1);
             } else {
                 DCHECK(child->op == JsonFlatPath::OP_INCLUDE || child->op == JsonFlatPath::OP_NEW_LEVEL);
                 bool has_value = false;
@@ -284,14 +296,18 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
                         continue;
                     }
                 }
-                vpack::Builder temp_builder;
+                while (_temp_builders.size() <= depth) {
+                    _temp_builders.emplace_back(std::make_unique<vpack::Builder>());
+                }
+                vpack::Builder& temp_builder = *_temp_builders[depth];
+                temp_builder.clear();
                 temp_builder.add(vpack::Value(vpack::ValueType::Object));
                 // Use IN_TREE=false for empty remain to build from flat columns only,
                 // IN_TREE=true otherwise to merge remain and flat columns
                 if (v.isEmptyObject()) {
-                    _merge_json_with_remain<false>(child, &v, &temp_builder, index, keep);
+                    _merge_json_with_remain<false>(child, &v, &temp_builder, index, keep, depth + 1);
                 } else {
-                    _merge_json_with_remain<true>(child, &v, &temp_builder, index, keep);
+                    _merge_json_with_remain<true>(child, &v, &temp_builder, index, keep, depth + 1);
                 }
                 temp_builder.close();
                 auto temp_slice = temp_builder.slice();
@@ -314,9 +330,8 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
             continue;
         }
 
-        // Skip keys already processed from remain in the first loop when IN_TREE=true
-        bool key_processed_from_remain = remain->hasKey(vpack::StringRef(child_name.data(), child_name.size()));
-        if (key_processed_from_remain) {
+        // Skip keys already processed from remain in the first loop.
+        if (child->last_row == stamp) {
             continue;
         }
 
