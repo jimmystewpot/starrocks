@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "column/column.h"
+#include "column/flat_json/flat_json_internal.h"
 #include "column/flat_json/json_flat_path.h"
 #include "types/logical_type.h"
 
@@ -52,14 +53,26 @@ private:
     // Fill one row that repeats a key of the layout, see _flatten().
     void _flatten_duplicate_row(const vpack::Slice& value, const JsonFlatPath* root);
 
+    // Direct VPack .get() path lookup used when HAS_REMAIN=false and the layout has few target paths.
+    void _flatten_direct(const Column* json_column, const JsonColumn* json_data);
+
 private:
+    struct DirectPath {
+        std::vector<std::string> segments;
+        size_t col_index = 0;
+        flat_json::JsonFlatExtractFunc extract_func = nullptr;
+    };
+
     bool _has_remain = false;
     // note: paths may be less 1 than flat columns
     std::vector<std::string> _dst_paths;
     std::shared_ptr<JsonFlatPath> _dst_root;
+    std::vector<flat_json::JsonFlatExtractFunc> _extract_funcs;
+    std::vector<DirectPath> _direct_paths;
 
     MutableColumns _flat_columns;
-    JsonColumn* _remain;
+    JsonColumn* _remain = nullptr;
+    vpack::Builder _remain_builder;
 
     // Stamp of the row being flattened, kept in JsonFlatPath::last_row of the layout nodes it reaches.
     uint32_t _row_stamp = 0;

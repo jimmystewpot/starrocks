@@ -599,4 +599,70 @@ TEST(JsonMergerTest, FlatJsonIsBaseTypeMatchesLegacySet) {
     }
 }
 
+TEST(JsonMergerTest, FlattenerDirectLookupMatchesFullFlattenOnSparseNestedAndDuplicateRows) {
+    // Tests HAS_REMAIN=false extraction (query path on sparse remain) with:
+    // - single & multi-path nested extraction
+    // - missing intermediate objects, scalar intermediate values, empty objects, JSON null, SQL NULL
+    // - repeated keys in stored VPack objects
+    auto raw_data = JsonColumn::create();
+    auto raw_nulls = NullColumn::create();
+    auto push_doc = [&](const std::string& json_str) {
+        raw_data->append(JsonValue::parse(json_str).value());
+        raw_nulls->append(0);
+    };
+    push_doc(R"({"a":10,"nested":{"target":"hit0","other":1},"k1":1,"k2":2,"k3":3,"k4":4})");
+    push_doc(R"({"k1":1,"k2":2,"k3":3,"k4":4,"k5":5})"); // all missing
+    push_doc(R"({"nested":"not_an_object","a":"42"})");  // wrong intermediate type + string-to-int
+    push_doc(R"({"nested":{},"a":null})");               // empty nested + JSON null leaf
+    push_doc(R"(null)");                                 // top-level JSON null
+    push_doc(R"([1,2,3])");                              // top-level JSON array
+    raw_data->append_default();                          // SQL NULL
+    raw_nulls->append(1);
+    // Duplicate key in stored VPack (build explicitly via vpack::Builder with checkAttributeUniqueness=false).
+    {
+        vpack::Builder b;
+        b.openObject();
+        b.add("a", vpack::Value(int64_t{100}));
+        b.add("a", vpack::Value(int64_t{200}));
+        b.add("nested", vpack::Value(vpack::ValueType::Object));
+        b.add("target", vpack::Value("dup_first"));
+        b.add("target", vpack::Value("dup_second"));
+        b.close();
+        b.close();
+        raw_data->append(JsonValue(b.slice()));
+        raw_nulls->append(0);
+    }
+
+    auto input = NullableColumn::create(std::move(raw_data), std::move(raw_nulls));
+    input->update_has_null();
+
+    // Test 1-path sparse lookup (exercises direct-lookup fast path) and 2-path nested lookup.
+    for (const auto& spec : std::vector<std::pair<std::vector<std::string>, std::vector<LogicalType>>>{
+                 {{"nested.target"}, {TYPE_VARCHAR}},
+                 {{"a", "nested.target"}, {TYPE_BIGINT, TYPE_VARCHAR}},
+         }) {
+        JsonFlattener no_remain(spec.first, spec.second, false);
+        no_remain.flatten(input.get());
+        auto cols_no_remain = no_remain.mutable_result();
+
+        JsonFlattener with_remain(spec.first, spec.second, true);
+        with_remain.flatten(input.get());
+        auto cols_with_remain = with_remain.mutable_result();
+
+        ASSERT_EQ(spec.first.size(), cols_no_remain.size());
+        for (size_t c = 0; c < spec.first.size(); ++c) {
+            ASSERT_EQ(input->size(), cols_no_remain[c]->size());
+            ASSERT_EQ(input->size(), cols_with_remain[c]->size());
+            for (size_t r = 0; r < input->size(); ++r) {
+                EXPECT_EQ(cols_with_remain[c]->is_null(r), cols_no_remain[c]->is_null(r))
+                        << "col=" << c << " row=" << r;
+                if (!cols_with_remain[c]->is_null(r)) {
+                    EXPECT_EQ(cols_with_remain[c]->debug_item(r), cols_no_remain[c]->debug_item(r))
+                            << "col=" << c << " row=" << r;
+                }
+            }
+        }
+    }
+}
+
 } // namespace starrocks

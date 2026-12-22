@@ -650,7 +650,7 @@ void JsonPathDeriver::_visit_json_paths(const vpack::Slice& value, JsonFlatPath*
             }
             vpack::ValueType json_type = v.type();
             child->json_type = flat_json::get_compatibility_type(json_type, child->json_type);
-            child->base_type_count += flat_json::JSON_BASE_TYPE.count(json_type);
+            child->base_type_count += flat_json::is_base_type(json_type);
             if (json_type == vpack::ValueType::UInt) {
                 child->max_uint = std::max(child->max_uint, v.getUIntUnchecked());
             } else if (json_type == vpack::ValueType::Int || json_type == vpack::ValueType::SmallInt) {

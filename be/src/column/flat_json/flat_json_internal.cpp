@@ -39,29 +39,29 @@ void extract_number(const vpack::Slice* json, NullableColumn* result) {
     // NOTE: this function catch all vpack exceptions, so it must be exception-safe, instead of modifying the result into
     // an inconsistence state where null_column and data_column have different sizes.
     using CppType = RunTimeCppType<TYPE>;
-    Datum datum;
+    bool is_null = true;
+    CppType value{};
     try {
         if (LIKELY(json->isNumber() || json->isString())) {
             auto st = get_number_from_vpjson<TYPE>(*json);
             if (st.ok()) {
-                datum.set<CppType>(st.value());
+                value = st.value();
+                is_null = false;
             }
-        } else if (json->isNone() || json->isNull()) {
-            datum.set_null();
         } else if (json->isBool()) {
-            datum.set<CppType>(static_cast<CppType>(json->getBool()));
-        } else {
-            datum.set_null();
+            value = static_cast<CppType>(json->getBool());
+            is_null = false;
         }
     } catch (const vpack::Exception& e) {
         LOG(INFO) << "vpack::Exception in extract_number: " << e.what();
-        datum.set_null();
+        is_null = true;
     }
 
-    if (datum.is_null()) {
+    if (is_null) {
         result->append_nulls(1);
     } else {
-        result->append_datum(datum);
+        down_cast<RunTimeColumnType<TYPE>*>(result->data_column_raw_ptr())->append(value);
+        result->null_column_raw_ptr()->append(0);
     }
 }
 
@@ -118,13 +118,15 @@ void extract_string(const vpack::Slice* json, NullableColumn* result) {
         } else if (json->isString()) {
             vpack::ValueLength len;
             const char* str = json->getStringUnchecked(len);
-            result->append_datum(Datum(Slice(str, len)));
+            down_cast<BinaryColumn*>(result->data_column_raw_ptr())->append(Slice(str, len));
+            result->null_column_raw_ptr()->append(0);
         } else {
             vpack::Options options = vpack::Options::Defaults;
             options.singleLinePrettyPrint = true;
             options.dumpAttributesInIndexOrder = false;
             std::string str = json->toJson(&options);
-            result->append_datum(Datum(Slice(str)));
+            down_cast<BinaryColumn*>(result->data_column_raw_ptr())->append(Slice(str));
+            result->null_column_raw_ptr()->append(0);
         }
     } catch (const vpack::Exception& e) {
         LOG(INFO) << "vpack::Exception in extract_string: " << e.what();
@@ -417,7 +419,7 @@ void JsonValueStats::update(const Column& column) {
         const auto type = v.type();
         values++;
         json_type = get_compatibility_type(type, json_type);
-        base_type_count += JSON_BASE_TYPE.count(type);
+        base_type_count += is_base_type(type);
         if (type == vpack::ValueType::UInt) {
             max_uint = std::max(max_uint, v.getUIntUnchecked());
         } else if (type == vpack::ValueType::Int || type == vpack::ValueType::SmallInt) {

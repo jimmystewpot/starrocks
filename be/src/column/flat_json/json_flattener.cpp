@@ -37,11 +37,15 @@ JsonFlattener::JsonFlattener(const std::vector<std::string>& paths, const std::v
                              bool has_remain)
         : _has_remain(has_remain), _dst_paths(paths) {
     _dst_root = std::make_shared<JsonFlatPath>();
+    _extract_funcs.reserve(_dst_paths.size());
 
     for (size_t i = 0; i < _dst_paths.size(); i++) {
         auto* leaf = JsonFlatPath::normalize_from_path(_dst_paths[i], _dst_root.get());
         leaf->type = types[i];
         leaf->index = i;
+        DCHECK(flat_json::JSON_EXTRACT_FUNC.contains(types[i])) << "unsupported json type: " << types[i];
+        auto func = flat_json::JSON_EXTRACT_FUNC.at(types[i]);
+        _extract_funcs.emplace_back(func);
 
         _flat_columns.emplace_back(ColumnHelper::create_column(TypeDescriptor(types[i]), true));
     }
@@ -49,6 +53,19 @@ JsonFlattener::JsonFlattener(const std::vector<std::string>& paths, const std::v
     if (_has_remain) {
         _flat_columns.emplace_back(ColumnHelper::create_column(TypeDescriptor(LogicalType::TYPE_JSON), false));
         _remain = down_cast<JsonColumn*>(_flat_columns.back().get());
+    } else if (_dst_paths.size() <= 4) {
+        _direct_paths.reserve(_dst_paths.size());
+        for (size_t i = 0; i < _dst_paths.size(); i++) {
+            DirectPath dp;
+            dp.col_index = i;
+            dp.extract_func = _extract_funcs[i];
+            for (std::string_view rest = _dst_paths[i]; !rest.empty();) {
+                auto [key, next] = JsonFlatPath::split_path(rest);
+                dp.segments.emplace_back(key);
+                rest = next;
+            }
+            _direct_paths.emplace_back(std::move(dp));
+        }
     }
 }
 void JsonFlattener::flatten(const Column* json_column) {
@@ -73,7 +90,11 @@ void JsonFlattener::flatten(const Column* json_column) {
             down_cast<NullableColumn*>(_flat_columns[i].get())->update_has_null();
         }
     } else {
-        _flatten<false>(json_column, json_data);
+        if (!_direct_paths.empty()) {
+            _flatten_direct(json_column, json_data);
+        } else {
+            _flatten<false>(json_column, json_data);
+        }
         for (size_t i = 0; i < _flat_columns.size(); i++) {
             down_cast<NullableColumn*>(_flat_columns[i].get())->update_has_null();
         }
@@ -126,10 +147,7 @@ bool JsonFlattener::_flatten_json(const vpack::Slice& value, const JsonFlatPath*
             DCHECK(_flat_columns.size() > index);
             DCHECK(_flat_columns[index]->is_nullable());
             auto* c = down_cast<NullableColumn*>(_flat_columns[index].get());
-            DCHECK(flat_json::JSON_EXTRACT_FUNC.contains(child->second->type))
-                    << "unsupported json type: " << child->second->type;
-            auto func = flat_json::JSON_EXTRACT_FUNC.at(child->second->type);
-            func(&v, c);
+            _extract_funcs[index](&v, c);
             *hit_count += 1;
             // not leaf node, should goto deep
         } else if (v.isObject()) {
@@ -194,12 +212,12 @@ void JsonFlattener::_flatten(const Column* json_column, const JsonColumn* json_d
         _row_stamp++;
         _duplicate = false;
         if constexpr (HAS_REMAIN) {
-            vpack::Builder builder;
-            builder.add(vpack::Value(vpack::ValueType::Object));
-            _flatten_json<HAS_REMAIN>(vslice, _dst_root.get(), &builder, &hit_count);
+            _remain_builder.clear();
+            _remain_builder.add(vpack::Value(vpack::ValueType::Object));
+            _flatten_json<HAS_REMAIN>(vslice, _dst_root.get(), &_remain_builder, &hit_count);
             if (LIKELY(!_duplicate)) {
-                builder.close();
-                _remain->append(JsonValue(builder.slice()));
+                _remain_builder.close();
+                _remain->append(JsonValue(_remain_builder.slice()));
             }
         } else {
             _flatten_json<HAS_REMAIN>(vslice, _dst_root.get(), nullptr, &hit_count);
@@ -244,10 +262,54 @@ void JsonFlattener::_flatten_duplicate_row(const vpack::Slice& value, const Json
             if (v.isNone()) {
                 c->append_nulls(1);
             } else {
-                flat_json::JSON_EXTRACT_FUNC.at(child->type)(&v, c);
+                _extract_funcs[child->index](&v, c);
             }
         } else {
             _flatten_duplicate_row(v, child.get());
+        }
+    }
+}
+
+void JsonFlattener::_flatten_direct(const Column* json_column, const JsonColumn* json_data) {
+    const size_t num_rows = json_column->size();
+    const bool nullable_input = json_column->is_nullable();
+    const uint8_t* null_data =
+            nullable_input ? down_cast<const NullableColumn*>(json_column)->null_column()->immutable_data().data()
+                           : nullptr;
+    const bool has_null = nullable_input && json_column->has_null();
+
+    for (size_t row = 0; row < num_rows; row++) {
+        if (has_null && null_data[row]) {
+            for (const auto& dp : _direct_paths) {
+                down_cast<NullableColumn*>(_flat_columns[dp.col_index].get())->append_nulls(1);
+            }
+            continue;
+        }
+        const auto vslice = json_data->get_object(row)->to_vslice();
+        if (!vslice.isObject() || vslice.isEmptyObject()) {
+            for (const auto& dp : _direct_paths) {
+                down_cast<NullableColumn*>(_flat_columns[dp.col_index].get())->append_nulls(1);
+            }
+            continue;
+        }
+        for (const auto& dp : _direct_paths) {
+            vpack::Slice cur = vslice;
+            for (const auto& seg : dp.segments) {
+                if (!cur.isObject()) {
+                    cur = vpack::Slice::noneSlice();
+                    break;
+                }
+                cur = cur.get(vpack::StringRef(seg.data(), seg.size()));
+                if (cur.isNone()) {
+                    break;
+                }
+            }
+            auto* c = down_cast<NullableColumn*>(_flat_columns[dp.col_index].get());
+            if (cur.isNone()) {
+                c->append_nulls(1);
+            } else {
+                dp.extract_func(&cur, c);
+            }
         }
     }
 }
