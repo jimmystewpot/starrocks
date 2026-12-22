@@ -2721,4 +2721,62 @@ TEST_F(JsonFunctionsTest, get_native_json_string_long_keys_and_nested_array_sele
     EXPECT_TRUE(arr_wild->is_null(2));
 }
 
+TEST_F(JsonFunctionsTest, lazy_flat_json_direct_fast_path_handles_schema_changes_across_chunks) {
+    // Reuses one FunctionContext across 3 chunks with different flat layouts:
+    //   chunk 1: target path $.k is flat VARCHAR (exact-type fast path)
+    //   chunk 2: target path $.k is flat BIGINT (type mismatch -> cast fallback)
+    //   chunk 3: target path $.k is only in remain (not in flat_column_paths -> flatten fallback)
+    bool prev_lazy = config::enable_lazy_dynamic_flat_json;
+    config::enable_lazy_dynamic_flat_json = true;
+    DeferOp restore([&]() { config::enable_lazy_dynamic_flat_json = prev_lazy; });
+
+    auto make_flat_chunk = [](const std::vector<std::string>& docs, const std::vector<std::string>& paths,
+                              const std::vector<LogicalType>& types, bool has_remain) {
+        auto whole = JsonColumn::create();
+        for (const auto& d : docs) {
+            whole->append(JsonValue::parse(d).value());
+        }
+        JsonFlattener flattener(paths, types, has_remain);
+        flattener.flatten(whole.get());
+        auto flat = JsonColumn::create();
+        flat->set_flat_columns(paths, types, flattener.mutable_result());
+        return flat;
+    };
+
+    auto c1 = make_flat_chunk({R"({"k":"hello"})", R"({"k":"world"})"}, {"k"}, {TYPE_VARCHAR}, false);
+    auto c2 = make_flat_chunk({R"({"k":123})", R"({"k":456})"}, {"k"}, {TYPE_BIGINT}, false);
+    auto c3 = make_flat_chunk({R"({"other":1,"k":"from_remain"})", R"({"other":2})"}, {"other"}, {TYPE_BIGINT}, true);
+
+    ColumnBuilder<TYPE_VARCHAR> pb(1);
+    pb.append("$.k");
+    auto path_col = pb.build(true);
+    path_col->as_mutable_raw_ptr()->resize(2);
+
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    Columns init_cols{c1, path_col};
+    ctx->set_constant_columns(init_cols);
+    ASSERT_TRUE(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
+
+    // Chunk 1: exact match fast path
+    auto r1 = JsonFunctions::get_native_json_string(ctx.get(), Columns{c1, path_col}).value();
+    ASSERT_EQ(2, r1->size());
+    EXPECT_EQ("hello", r1->get(0).get_slice().to_string());
+    EXPECT_EQ("world", r1->get(1).get_slice().to_string());
+
+    // Chunk 2: type mismatch -> cast fallback
+    auto r2 = JsonFunctions::get_native_json_string(ctx.get(), Columns{c2, path_col}).value();
+    ASSERT_EQ(2, r2->size());
+    EXPECT_EQ("123", r2->get(0).get_slice().to_string());
+    EXPECT_EQ("456", r2->get(1).get_slice().to_string());
+
+    // Chunk 3: in remain -> flattener fallback
+    auto r3 = JsonFunctions::get_native_json_string(ctx.get(), Columns{c3, path_col}).value();
+    ASSERT_EQ(2, r3->size());
+    EXPECT_FALSE(r3->is_null(0));
+    EXPECT_EQ("from_remain", r3->get(0).get_slice().to_string());
+    EXPECT_TRUE(r3->is_null(1));
+
+    ASSERT_TRUE(JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
+}
+
 } // namespace starrocks

@@ -400,7 +400,6 @@ static StatusOr<ColumnPtr> _extract_with_hyper(NativeJsonState* state, const std
             state->init_flat = true;
         });
     }
-    std::vector<std::string> dst_path{state->flat_path};
     LogicalType dtype = state->flat_column_type;
     if constexpr (TargetType == TYPE_UNKNOWN) {
         if (dtype == TYPE_UNKNOWN) {
@@ -414,6 +413,23 @@ static StatusOr<ColumnPtr> _extract_with_hyper(NativeJsonState* state, const std
             }
         }
     }
+    // Fast path: when the requested path is an exact match for a flat sub-column of the exact
+    // target type, return it directly without constructing a HyperJsonTransformer per chunk.
+    if (!state->flat_path.empty()) {
+        const auto& src_paths = json_column->flat_column_paths();
+        const auto& src_types = json_column->flat_column_types();
+        for (size_t i = 0; i < src_paths.size(); i++) {
+            if (src_paths[i] == state->flat_path) {
+                if (src_types[i] == dtype) {
+                    const auto& col = json_column->get_flat_field(static_cast<int>(i));
+                    col->check_or_die();
+                    return col;
+                }
+                break;
+            }
+        }
+    }
+    std::vector<std::string> dst_path{state->flat_path};
     std::vector<LogicalType> dst_type{dtype};
     HyperJsonTransformer transform(dst_path, dst_type, false);
     transform.init_read_task(json_column->flat_column_paths(), json_column->flat_column_types(),
