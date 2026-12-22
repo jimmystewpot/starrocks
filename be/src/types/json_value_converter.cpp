@@ -33,12 +33,38 @@ static size_t MAX_VALUE_LENGTH_FOR_ERRMSG = 1024;
 
 // Convert SIMD-JSON object to a JsonValue
 class SimdJsonConverter {
+    struct Scratch {
+        static constexpr size_t kMaxRetainedBytes = 64 * 1024;
+        vpack::Builder builder;
+        faststring key_buf;
+        faststring val_buf;
+
+        void reset_for_row() {
+            builder.clear();
+            if (UNLIKELY(builder.bufferRef().capacity() > kMaxRetainedBytes)) {
+                builder = vpack::Builder();
+            }
+            if (UNLIKELY(key_buf.capacity() > kMaxRetainedBytes)) {
+                key_buf.shrink_to_fit();
+            }
+            if (UNLIKELY(val_buf.capacity() > kMaxRetainedBytes)) {
+                val_buf.shrink_to_fit();
+            }
+        }
+    };
+
+    static Scratch& thread_scratch() {
+        thread_local Scratch scratch;
+        return scratch;
+    }
+
 public:
     static StatusOr<JsonValue> create(SimdJsonValue value) {
         try {
-            vpack::Builder builder;
-            RETURN_IF_ERROR(convert(value, {}, false, &builder, 0, JsonValue::max_nesting_depth()));
-            return JsonValue(builder.slice());
+            Scratch& scratch = thread_scratch();
+            scratch.reset_for_row();
+            RETURN_IF_ERROR(convert(value, {}, false, &scratch, 0, JsonValue::max_nesting_depth()));
+            return JsonValue(scratch.builder.slice());
         } catch (simdjson::simdjson_error& e) {
             // raw_json_token() returns a bounded string_view into the input buffer. Constructing a
             // string_view from get_raw_json_string().raw() instead (a bare, non-NUL-terminated
@@ -60,9 +86,10 @@ public:
 
     static StatusOr<JsonValue> create(SimdJsonObject value) {
         try {
-            vpack::Builder builder;
-            RETURN_IF_ERROR(convert(value, {}, false, &builder, 0, JsonValue::max_nesting_depth()));
-            return JsonValue(builder.slice());
+            Scratch& scratch = thread_scratch();
+            scratch.reset_for_row();
+            RETURN_IF_ERROR(convert(value, {}, false, &scratch, 0, JsonValue::max_nesting_depth()));
+            return JsonValue(scratch.builder.slice());
         } catch (simdjson::simdjson_error& e) {
             // raw_json() spans the object but consume()s it, so on a malformed document (iterate()
             // validates lazily, so a value-materialization error can fire before a structural error)
@@ -83,33 +110,32 @@ private:
     // This path recurses once per JSON nesting level and builds the vpack::Builder directly, never
     // through vpack::Parser, so the parser's maxNestingDepth cap does not reach it. Apply the shared
     // JSON depth cap (JsonValue::max_nesting_depth()) here too, resolved once and threaded down.
-    static Status convert(SimdJsonValue value, std::string_view field_name, bool is_object, vpack::Builder* builder,
-                          int depth, int max_depth) {
+    static Status convert(SimdJsonValue value, std::string_view field_name, bool is_object, Scratch* scratch, int depth,
+                          int max_depth) {
         switch (value.type()) {
         case so::json_type::array: {
-            RETURN_IF_ERROR(convert(value.get_array().value(), field_name, is_object, builder, depth, max_depth));
+            RETURN_IF_ERROR(convert(value.get_array().value(), field_name, is_object, scratch, depth, max_depth));
             break;
         }
         case so::json_type::object: {
-            RETURN_IF_ERROR(convert(value.get_object().value(), field_name, is_object, builder, depth, max_depth));
+            RETURN_IF_ERROR(convert(value.get_object().value(), field_name, is_object, scratch, depth, max_depth));
             break;
         }
         case so::json_type::number: {
-            RETURN_IF_ERROR(convert_number(value, field_name, is_object, builder));
+            RETURN_IF_ERROR(convert_number(value, field_name, is_object, &scratch->builder));
             break;
         }
         case so::json_type::string: {
-            faststring buffer;
-            auto str = value_get_string_safe(&value, &buffer);
-            RETURN_IF_ERROR(convert(str.value(), field_name, is_object, builder));
+            auto str = value_get_string_safe(&value, &scratch->val_buf);
+            RETURN_IF_ERROR(convert(str.value(), field_name, is_object, &scratch->builder));
             break;
         }
         case so::json_type::boolean: {
-            RETURN_IF_ERROR(convert(value.get_bool().value(), field_name, is_object, builder));
+            RETURN_IF_ERROR(convert(value.get_bool().value(), field_name, is_object, &scratch->builder));
             break;
         }
         case so::json_type::null: {
-            RETURN_IF_ERROR(convert_null(field_name, is_object, builder));
+            RETURN_IF_ERROR(convert_null(field_name, is_object, &scratch->builder));
             break;
         }
         default: {
@@ -120,38 +146,39 @@ private:
         return Status::OK();
     }
 
-    static Status convert(SimdJsonObject obj, std::string_view field_name, bool is_object, vpack::Builder* builder,
-                          int depth, int max_depth) {
+    static Status convert(SimdJsonObject obj, std::string_view field_name, bool is_object, Scratch* scratch, int depth,
+                          int max_depth) {
         if (depth + 1 > max_depth) {
             return Status::DataQualityError(strings::Substitute("JSON nesting depth exceeds maximum $0", max_depth));
         }
+        vpack::Builder* builder = &scratch->builder;
         if (is_object) {
-            builder->add(toStringRef(field_name), vpack::Value(vpack::ValueType::Object));
+            builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(vpack::ValueType::Object));
         } else {
             builder->add(vpack::Value(vpack::ValueType::Object));
         }
         for (auto field : obj) {
-            faststring buffer;
-            auto key = field_unescaped_key_safe(field, &buffer);
+            auto key = field_unescaped_key_safe(field, &scratch->key_buf);
             auto value = field.value().value();
-            RETURN_IF_ERROR(convert(value, key.value(), true, builder, depth + 1, max_depth));
+            RETURN_IF_ERROR(convert(value, key.value(), true, scratch, depth + 1, max_depth));
         }
         builder->close();
         return Status::OK();
     }
 
-    static Status convert(SimdJsonArray arr, std::string_view field_name, bool is_object, vpack::Builder* builder,
-                          int depth, int max_depth) {
+    static Status convert(SimdJsonArray arr, std::string_view field_name, bool is_object, Scratch* scratch, int depth,
+                          int max_depth) {
         if (depth + 1 > max_depth) {
             return Status::DataQualityError(strings::Substitute("JSON nesting depth exceeds maximum $0", max_depth));
         }
+        vpack::Builder* builder = &scratch->builder;
         if (is_object) {
-            builder->add(toStringRef(field_name), vpack::Value(vpack::ValueType::Array));
+            builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(vpack::ValueType::Array));
         } else {
             builder->add(vpack::Value(vpack::ValueType::Array));
         }
         for (auto element : arr) {
-            RETURN_IF_ERROR(convert(element.value(), {}, false, builder, depth + 1, max_depth));
+            RETURN_IF_ERROR(convert(element.value(), {}, false, scratch, depth + 1, max_depth));
         }
         builder->close();
         return Status::OK();
@@ -160,36 +187,40 @@ private:
     static inline Status convert_number(SimdJsonValue value, std::string_view field_name, bool is_object,
                                         vpack::Builder* builder) {
         DCHECK(value.type() == so::json_type::number);
-        // can't use value.get_number().get_number_type() because it will throw exception if it's a big integer
-        switch (value.get_number_type()) {
-        case SimdJsonNumberType::floating_point_number: {
-            SimdJsonNumber num = value.get_number().value();
-            if (is_object) {
-                builder->add(toStringRef(field_name), vpack::Value((num.get_double())));
-            } else {
-                builder->add(vpack::Value((num.get_double())));
+        SimdJsonNumber num;
+        auto err = value.get_number().get(num);
+        if (LIKELY(err == simdjson::SUCCESS)) {
+            switch (num.get_number_type()) {
+            case SimdJsonNumberType::floating_point_number: {
+                if (is_object) {
+                    builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(num.get_double()));
+                } else {
+                    builder->add(vpack::Value(num.get_double()));
+                }
+                return Status::OK();
             }
-            break;
-        }
-        case SimdJsonNumberType::signed_integer: {
-            SimdJsonNumber num = value.get_number().value();
-            if (is_object) {
-                builder->add(toStringRef(field_name), vpack::Value((num.get_int64())));
-            } else {
-                builder->add(vpack::Value((num.get_int64())));
+            case SimdJsonNumberType::signed_integer: {
+                if (is_object) {
+                    builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(num.get_int64()));
+                } else {
+                    builder->add(vpack::Value(num.get_int64()));
+                }
+                return Status::OK();
             }
-            break;
-        }
-        case SimdJsonNumberType::unsigned_integer: {
-            SimdJsonNumber num = value.get_number().value();
-            if (is_object) {
-                builder->add(toStringRef(field_name), vpack::Value((num.get_uint64())));
-            } else {
-                builder->add(vpack::Value((num.get_uint64())));
+            case SimdJsonNumberType::unsigned_integer: {
+                if (is_object) {
+                    builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(num.get_uint64()));
+                } else {
+                    builder->add(vpack::Value(num.get_uint64()));
+                }
+                return Status::OK();
             }
-            break;
+            default:
+                return Status::InternalError(
+                        fmt::format("unsupported json number: {}", static_cast<int>(num.get_number_type())));
+            }
         }
-        case SimdJsonNumberType::big_integer: {
+        if (err == simdjson::BIGINT_ERROR) {
             // try to convert big integer to double which is same as that of velocypack,
             // see https://github.com/arangodb/velocypack/blob/XYZ1.0/include/velocypack/Parser.h#L43
             auto s = value.raw_json_token();
@@ -201,24 +232,20 @@ private:
                 return Status::InvalidArgument(err_msg);
             }
             if (is_object) {
-                builder->add(toStringRef(field_name), vpack::Value(val));
+                builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(val));
             } else {
                 builder->add(vpack::Value(val));
             }
-            break;
+            return Status::OK();
         }
-        default:
-            return Status::InternalError(
-                    fmt::format("unsupported json number: {}", static_cast<int>(value.get_number_type().value())));
-        }
-        return Status::OK();
+        throw simdjson::simdjson_error(err);
     }
 
     static inline Status convert(std::string_view str, std::string_view field_name, bool is_object,
                                  vpack::Builder* builder) {
         auto value = vpack::ValuePair(toStringRef(str), vpack::ValueType::String);
         if (is_object) {
-            builder->add(toStringRef(field_name), value);
+            builder->addUnchecked(keyData(field_name), field_name.size(), value);
         } else {
             builder->add(value);
         }
@@ -227,7 +254,7 @@ private:
 
     static inline Status convert(bool value, std::string_view field_name, bool is_object, vpack::Builder* builder) {
         if (is_object) {
-            builder->add(toStringRef(field_name), vpack::Value(value));
+            builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(value));
         } else {
             builder->add(vpack::Value(value));
         }
@@ -236,7 +263,7 @@ private:
 
     static inline Status convert_null(std::string_view field_name, bool is_object, vpack::Builder* builder) {
         if (is_object) {
-            builder->add(toStringRef(field_name), vpack::Value(vpack::ValueType::Null));
+            builder->addUnchecked(keyData(field_name), field_name.size(), vpack::Value(vpack::ValueType::Null));
         } else {
             builder->add(vpack::Value(vpack::ValueType::Null));
         }
@@ -244,6 +271,7 @@ private:
     }
 
 private:
+    static inline const char* keyData(std::string_view view) { return view.empty() ? "" : view.data(); }
     static inline vpack::StringRef toStringRef(std::string_view view) {
         return {view.empty() ? "" : view.data(), view.length()};
     }

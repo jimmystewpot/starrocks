@@ -432,4 +432,24 @@ TEST(JsonValueTest, ConvertFromSimdjsonRejectsExcessiveNestingDepth) {
     }
 }
 
+TEST(JsonValueTest, ConvertFromSimdjsonEscapedNestedKeysValuesAndAllNumberTypes) {
+    using namespace simdjson;
+    const std::string json =
+            R"({"esc\"key":{"inner\\key":"val\"with\\escapes\nline2","empty":"","u":"\u00e9"},"neg":-9223372036854775808,"pos":9223372036854775807,"u64":18446744073709551615,"dbl":3.14159,"big":99999999999999999999999999999,"arr":[true,false,null,"s"],"b":true})";
+
+    ondemand::parser parser;
+    // Run multiple times on the same thread to verify thread_local scratch buffers do not leak state.
+    for (int iter = 0; iter < 3; ++iter) {
+        padded_string padded(json);
+        ondemand::document doc = parser.iterate(padded);
+        ondemand::object obj = doc.get_object();
+        auto converted = JsonValue::from_simdjson(&obj);
+        ASSERT_TRUE(converted.ok()) << converted.status();
+
+        auto expected = JsonValue::parse(json);
+        ASSERT_TRUE(expected.ok()) << expected.status();
+        EXPECT_EQ(expected.value(), converted.value()) << "iter=" << iter;
+    }
+}
+
 } // namespace starrocks
