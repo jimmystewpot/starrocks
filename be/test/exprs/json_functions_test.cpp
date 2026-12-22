@@ -2673,4 +2673,52 @@ INSTANTIATE_TEST_SUITE_P(JsonPrettyTest, JsonPrettyTestFixture,
                                                                false, "Empty array (Occupies lines)"},
                                            JsonPrettyTestParam{"", "", true, "Null input should return null"}));
 
+TEST_F(JsonFunctionsTest, get_native_json_string_long_keys_and_nested_array_selectors) {
+    // Verifies zero-copy key traversal (>15-byte keys beyond SSO) and inline SINGLE/WILDCARD array selectors.
+    auto jsons = JsonColumn::create();
+    jsons->append(
+            JsonValue::parse(
+                    R"({"commit":{"collection_identifier":"app.bsky.feed.post","record":{"facets":[{"features":[{"tag":"alpha"},{"tag":"beta"}]}]}}})")
+                    .value());
+    jsons->append(
+            JsonValue::parse(R"({"commit":{"collection_identifier":"app.bsky.feed.like","record":{"facets":[]}}})")
+                    .value());
+    jsons->append(JsonValue::parse(R"({"commit":{"collection_identifier":"app.bsky.feed.repost"}})").value());
+
+    auto eval_const_path = [&](const std::string& path_str) {
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        ColumnBuilder<TYPE_VARCHAR> pb(1);
+        pb.append(path_str);
+        auto path_col = pb.build(true);
+        path_col->as_mutable_raw_ptr()->resize(jsons->size());
+        Columns cols{jsons, path_col};
+        ctx->set_constant_columns(cols);
+        EXPECT_TRUE(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
+        auto res = JsonFunctions::get_native_json_string(ctx.get(), cols);
+        EXPECT_TRUE(JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
+        EXPECT_TRUE(res.ok()) << res.status();
+        return res.value();
+    };
+
+    auto nested = eval_const_path("$.commit.collection_identifier");
+    ASSERT_EQ(3, nested->size());
+    EXPECT_EQ("app.bsky.feed.post", nested->get(0).get_slice().to_string());
+    EXPECT_EQ("app.bsky.feed.like", nested->get(1).get_slice().to_string());
+    EXPECT_EQ("app.bsky.feed.repost", nested->get(2).get_slice().to_string());
+
+    auto arr_single = eval_const_path("$.commit.record.facets[0].features[1].tag");
+    ASSERT_EQ(3, arr_single->size());
+    EXPECT_FALSE(arr_single->is_null(0));
+    EXPECT_EQ("beta", arr_single->get(0).get_slice().to_string());
+    EXPECT_TRUE(arr_single->is_null(1));
+    EXPECT_TRUE(arr_single->is_null(2));
+
+    auto arr_wild = eval_const_path("$.commit.record.facets[0].features[*].tag");
+    ASSERT_EQ(3, arr_wild->size());
+    EXPECT_FALSE(arr_wild->is_null(0));
+    EXPECT_EQ(R"(["alpha", "beta"])", arr_wild->get(0).get_slice().to_string());
+    EXPECT_TRUE(arr_wild->is_null(1));
+    EXPECT_TRUE(arr_wild->is_null(2));
+}
+
 } // namespace starrocks

@@ -198,9 +198,9 @@ vpack::Slice JsonPathPiece::extract(vpack::Slice root, const std::vector<JsonPat
     vpack::Slice current_value = root;
 
     for (int i = path_index; i < jsonpath.size(); i++) {
-        auto& path_item = jsonpath[i];
-        auto item_key = path_item.key;
-        auto& array_selector = path_item.array_selector;
+        const auto& path_item = jsonpath[i];
+        const std::string& item_key = path_item.key;
+        const auto& array_selector = path_item.array_selector;
 
         vpack::Slice next_item = current_value;
         if (item_key == JSONPATH_ROOT) {
@@ -212,7 +212,7 @@ vpack::Slice JsonPathPiece::extract(vpack::Slice root, const std::vector<JsonPat
                 return noneJsonSlice();
             }
 
-            next_item = current_value.get(item_key);
+            next_item = current_value.get(vpack::StringRef(item_key.data(), item_key.size()));
         }
         if (next_item.isNone()) {
             return noneJsonSlice();
@@ -228,7 +228,15 @@ vpack::Slice JsonPathPiece::extract(vpack::Slice root, const std::vector<JsonPat
             if (!next_item.isArray()) {
                 return noneJsonSlice();
             }
-            array_selector->iterate(next_item, [&](vpack::Slice array_item) { next_item = array_item; });
+            const int idx = down_cast<const ArraySelectorSingle*>(array_selector.get())->index;
+            if (idx < 0 || static_cast<vpack::ValueLength>(idx) >= next_item.length()) {
+                return noneJsonSlice();
+            }
+            try {
+                next_item = next_item.at(idx);
+            } catch (const vpack::Exception&) {
+                return noneJsonSlice();
+            }
             break;
         }
         case WILDCARD:
@@ -239,8 +247,8 @@ vpack::Slice JsonPathPiece::extract(vpack::Slice root, const std::vector<JsonPat
             {
                 builder->clear();
                 vpack::ArrayBuilder ab(builder);
+                vpack::Builder tmpBuilder;
                 array_selector->iterate(next_item, [&](vpack::Slice array_item) {
-                    vpack::Builder tmpBuilder;
                     tmpBuilder.clear();
                     auto sub = extract(array_item, jsonpath, i + 1, &tmpBuilder);
                     if (!sub.isNone()) {

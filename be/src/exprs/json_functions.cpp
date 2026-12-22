@@ -562,32 +562,57 @@ StatusOr<ColumnPtr> JsonFunctions::_full_json_query_impl(FunctionContext* contex
     auto path_viewer = ColumnViewer<TYPE_VARCHAR>(columns[1]);
     ColumnBuilder<ResultType> result(num_rows);
 
+    auto* prepared = reinterpret_cast<NativeJsonState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+    const JsonPath* const_path =
+            (prepared != nullptr && !prepared->json_path.is_empty()) ? &prepared->json_path : nullptr;
+    const bool path_const_non_null = const_path != nullptr && !columns[1]->only_null() && !path_viewer.is_null(0);
+
     JsonPath stored_path;
     vpack::Builder builder;
-    for (int row = 0; row < num_rows; ++row) {
-        if (json_viewer.is_null(row) || path_viewer.is_null(row)) {
-            result.append_null();
-            continue;
-        }
-        JsonValue* json_value = json_viewer.value(row);
-        auto path_value = path_viewer.value(row);
-
-        auto jsonpath = get_prepared_or_parse(context, path_value, &stored_path);
-        if (!jsonpath.ok()) {
-            VLOG(2) << "parse json path failed: " << path_value;
-            result.append_null();
-            continue;
-        }
-
-        builder.clear();
-        vpack::Slice slice = JsonPath::extract(json_value, *jsonpath.value(), &builder);
-        if (scalar_type_only && !is_slice_scalar_type(slice)) {
-            result.append_null();
-        } else {
-            Status st = cast_vpjson_to<ResultType, false>(slice, result);
-            if (!st.ok()) {
+    if (LIKELY(path_const_non_null)) {
+        for (int row = 0; row < num_rows; ++row) {
+            if (json_viewer.is_null(row)) {
                 result.append_null();
                 continue;
+            }
+            JsonValue* json_value = json_viewer.value(row);
+            vpack::Slice slice = JsonPath::extract(json_value, *const_path, &builder);
+            if (scalar_type_only && !is_slice_scalar_type(slice)) {
+                result.append_null();
+            } else {
+                Status st = cast_vpjson_to<ResultType, false>(slice, result);
+                if (!st.ok()) {
+                    result.append_null();
+                    continue;
+                }
+            }
+        }
+    } else {
+        for (int row = 0; row < num_rows; ++row) {
+            if (json_viewer.is_null(row) || path_viewer.is_null(row)) {
+                result.append_null();
+                continue;
+            }
+            JsonValue* json_value = json_viewer.value(row);
+            auto path_value = path_viewer.value(row);
+
+            auto jsonpath = get_prepared_or_parse(context, path_value, &stored_path);
+            if (!jsonpath.ok()) {
+                VLOG(2) << "parse json path failed: " << path_value;
+                result.append_null();
+                continue;
+            }
+
+            builder.clear();
+            vpack::Slice slice = JsonPath::extract(json_value, *jsonpath.value(), &builder);
+            if (scalar_type_only && !is_slice_scalar_type(slice)) {
+                result.append_null();
+            } else {
+                Status st = cast_vpjson_to<ResultType, false>(slice, result);
+                if (!st.ok()) {
+                    result.append_null();
+                    continue;
+                }
             }
         }
     }
