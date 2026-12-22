@@ -69,3 +69,38 @@ target_sources(flat_json_vertical_compaction_mem_bench PRIVATE ${SRC_DIR}/servic
 ADD_BE_BENCH(${SRC_DIR}/bench/tdigest_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/spinlock_bench)
 
+# Lightweight JSON / Flat JSON benchmark linking only Expr/Column/Types/Common + json_path_deriver.cpp
+find_package(benchmark REQUIRED)
+add_executable(json_column_perf_bench
+    ${SRC_DIR}/bench/json_column_perf_bench.cpp
+    ${SRC_DIR}/storage/json_path_deriver.cpp
+)
+target_link_libraries(json_column_perf_bench
+    benchmark
+    benchmark_main
+    Expr
+    Platform
+    Geo
+    Runtime
+    StoragePrimitive
+    ColumnSortCore
+    ChunkCore
+    ColumnCore
+    Types
+    Common
+    Base
+    Gutil
+    StarRocksGen
+    hdfs
+    jvm
+    ${STARROCKS_DEPENDENCIES}
+    ${STARROCKS_STATIC_LINK_LIBS}
+    ${WL_LINK_DYNAMIC} ${STARROCKS_SYSTEM_LINK_LIBS} ${WRAP_LINKER_FLAGS}
+    gtest
+)
+set_target_properties(json_column_perf_bench PROPERTIES
+    COMPILE_FLAGS "-fno-access-control ${CXX_FLAGS_RELEASE}"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/output"
+)
+
+
