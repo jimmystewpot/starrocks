@@ -19,10 +19,6 @@ scan:
     - "**/spark-core_2.12-3.5.7.jar"
     # tencent cos_api
     - "**/cos_api-bundle-5.6.137.2.jar"
-    # parquet hadoop bundle
-    - "**/parquet-hadoop-bundle-1.18.1.jar"
-    # from fe and java extension
-    - "**/parquet-jackson-1.18.1.jar"
     # temporary: bundled Guava (CVE-2026-102554); remove after upstream upgrades
     - "**/hadoop-shaded-guava-1.5.0.jar"
     - "**/hbase-shaded-miscellaneous-4.1.10.jar"
