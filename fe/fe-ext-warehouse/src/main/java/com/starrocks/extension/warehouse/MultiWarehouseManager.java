@@ -44,6 +44,10 @@ import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.scheduler.slot.BaseSlotManager;
+import com.starrocks.qe.scheduler.slot.BaseSlotTracker;
+import com.starrocks.qe.scheduler.slot.LogicalSlot;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskManager;
@@ -62,12 +66,18 @@ import com.starrocks.sql.ast.warehouse.CreateWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.DropWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.ResumeWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.SuspendWarehouseStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.EnableDisableCnGroupStmt;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TCNGroupLoadInfo;
 import com.starrocks.warehouse.DefaultWarehouse;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.LazyComputeResource;
 import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -75,6 +85,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -109,6 +120,8 @@ public class MultiWarehouseManager extends WarehouseManager {
     private final Object ddlLock = new Object();
     private final ReentrantReadWriteLock dropNodeAttachLock = new ReentrantReadWriteLock();
     private final ConcurrentHashMap<Long, Long> tableIdToWarehouseId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, AtomicInteger> inFlightByWorkerGroup = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ConnectContext, Long> contextInFlightWorkerGroup = new ConcurrentHashMap<>();
     private final AtomicLong lastBackgroundWarnMs = new AtomicLong(0L);
     private final AtomicInteger activeCreateCount = new AtomicInteger(0);
 
@@ -227,10 +240,21 @@ public class MultiWarehouseManager extends WarehouseManager {
                 }
             }
 
-            ManagedWarehouse updated = current.withProperties(mergedProps, newComment, System.currentTimeMillis());
+            long nowMs = System.currentTimeMillis();
+            ManagedWarehouse updated = current.withProperties(mergedProps, newComment, nowMs);
+            if (updates != null && updates.containsKey(WarehousePropertyValidator.PROP_REPLICA_NUM)) {
+                int newReplica = parseReplicaNum(mergedProps);
+                CNGroupMeta primary = updated.getCNGroupByName(CNGroupMeta.DEFAULT_CNGROUP_NAME);
+                if (newReplica != oldReplica && primary != null) {
+                    Map<String, String> primaryProps = new LinkedHashMap<>(primary.getProperties());
+                    primaryProps.put(WarehousePropertyValidator.PROP_REPLICA_NUM, String.valueOf(newReplica));
+                    updated = updated.withAlteredCNGroup(primary.getName(), primaryProps, null, nowMs);
+                }
+            }
+            ManagedWarehouse finalUpdated = updated;
             try {
-                GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
-                        obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+                GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, finalUpdated,
+                        obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : finalUpdated));
             } catch (Throwable t) {
                 if (updatedStarMgrReplica && starOSAgent != null && primaryWgId >= 0L) {
                     try {
@@ -322,6 +346,273 @@ public class MultiWarehouseManager extends WarehouseManager {
                 }
             }
             LOG.info("Dropped warehouse '{}' (id={})", existing.getName(), existing.getId());
+        }
+    }
+
+    @Override
+    public void createCnGroup(CreateCnGroupStmt stmt) throws DdlException {
+        requireSharedDataMode();
+        String whName = requireValidWarehouseName(stmt == null ? null : stmt.getWarehouseName());
+        String cgName = requireValidCNGroupName(stmt == null ? null : stmt.getCnGroupName());
+        validateCNGroupNameFormat(cgName);
+
+        synchronized (ddlLock) {
+            ManagedWarehouse current = requireManagedWarehouseForMutation(whName, "add CNGroup to");
+            if (isDefaultCNGroupName(cgName)) {
+                throw new DdlException("Cannot create reserved CNGroup '" + CNGroupMeta.DEFAULT_CNGROUP_NAME + "'");
+            }
+            if (current.getCNGroupByName(cgName) != null) {
+                if (stmt.isSetIfNotExists()) {
+                    return;
+                }
+                throw ddlException(ErrorCode.ERR_CNGROUP_EXISTS, cgName);
+            }
+            int maxCNGroups = Math.max(1, Config.warehouse_max_cngroups_per_warehouse);
+            if (current.getCnGroups().size() >= maxCNGroups) {
+                throw new DdlException("Warehouse '" + whName + "' has reached the maximum number of CNGroups ("
+                        + maxCNGroups + ")");
+            }
+
+            Map<String, String> rawProps = stmt.getProperties();
+            Map<String, String> validatedProps = WarehousePropertyValidator.validateCreateCNGroupProperties(
+                    rawProps, current.getProperties());
+            String propComment = rawProps == null ? null : rawProps.get(WarehousePropertyValidator.PROP_COMMENT);
+            String comment = !Strings.isNullOrEmpty(stmt.getComment())
+                    ? stmt.getComment()
+                    : (propComment != null ? propComment : Strings.nullToEmpty(stmt.getComment()));
+
+            int minRoutableNodes = parseMinRoutableNodes(validatedProps);
+            if (minRoutableNodes <= 1) {
+                LOG.warn("CNGroup '{}' in warehouse '{}' has min_routable_nodes={}; single early-registered CNs may "
+                        + "experience shard skew during scale-out. Consider setting min_routable_nodes to the target "
+                        + "group size.", cgName, whName, minRoutableNodes);
+            }
+            if (current.getCnGroups().size() == 1) {
+                LOG.warn("Adding CNGroup '{}' to warehouse '{}' transitions the warehouse to multi-CNGroup mode and "
+                        + "automatically enables SELECT query queue admission control (can be opted out per session "
+                        + "via SET enable_query_queue = false).", cgName, whName);
+            }
+
+            GlobalStateMgr gsm = GlobalStateMgr.getCurrentState();
+            StarOSAgent starOSAgent = gsm.getStarOSAgent();
+            if (starOSAgent == null) {
+                throw new DdlException("StarOSAgent is not initialized");
+            }
+
+            long cnGroupId = gsm.getNextId();
+            String size = validatedProps.getOrDefault(
+                    WarehousePropertyValidator.PROP_SIZE, WarehousePropertyValidator.DEFAULT_SIZE);
+            int replicaNum = parseReplicaNum(validatedProps);
+            long workerGroupId;
+            activeCreateCount.incrementAndGet();
+            try {
+                workerGroupId = starOSAgent.createWorkerGroup(size, replicaNum);
+
+                long nowMs = System.currentTimeMillis();
+                CNGroupMeta newGroup = new CNGroupMeta(
+                        cnGroupId, cgName, workerGroupId, true, nowMs, nowMs, 0L, comment, validatedProps);
+                ManagedWarehouse updated = current.withAddedCNGroup(newGroup, nowMs);
+
+                try {
+                    gsm.getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
+                            obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+                } catch (Throwable t) {
+                    try {
+                        starOSAgent.deleteWorkerGroup(workerGroupId);
+                    } catch (Throwable cleanupErr) {
+                        LOG.warn("Best-effort cleanup of workerGroup {} failed after ADD CNGROUP '{}' failure in "
+                                + "warehouse '{}'", workerGroupId, cgName, whName, cleanupErr);
+                    }
+                    throw t;
+                }
+            } finally {
+                activeCreateCount.decrementAndGet();
+            }
+            LOG.info("Created CNGroup '{}' (id={}, workerGroupId={}, size={}, replicaNum={}) in warehouse '{}' (id={})",
+                    cgName, cnGroupId, workerGroupId, size, replicaNum, whName, current.getId());
+        }
+    }
+
+    @Override
+    public void dropCnGroup(DropCnGroupStmt stmt) throws DdlException {
+        requireSharedDataMode();
+        String whName = requireValidWarehouseName(stmt == null ? null : stmt.getWarehouseName());
+        String cgName = requireValidCNGroupName(stmt == null ? null : stmt.getCnGroupName());
+
+        synchronized (ddlLock) {
+            if (isDefaultWarehouseName(whName)) {
+                throw new DdlException("Cannot drop CNGroup from default_warehouse");
+            }
+            if (isDefaultCNGroupName(cgName)) {
+                throw new DdlException("Cannot drop " + CNGroupMeta.DEFAULT_CNGROUP_NAME);
+            }
+
+            GlobalStateMgr gsm = GlobalStateMgr.getCurrentState();
+            ManagedWarehouse current;
+            CNGroupMeta target;
+            try (LockCloseable ignored = new LockCloseable(dropNodeAttachLock.writeLock())) {
+                current = requireManagedWarehouseForMutation(whName, "drop CNGroup from");
+                target = current.getCNGroupByName(cgName);
+                if (target == null) {
+                    if (stmt.isSetIfExists()) {
+                        return;
+                    }
+                    throw ddlException(ErrorCode.ERR_UNKNOWN_CNGROUP, cgName);
+                }
+                if (target.isPrimary()) {
+                    throw new DdlException("Cannot drop " + CNGroupMeta.DEFAULT_CNGROUP_NAME);
+                }
+
+                // Always reject while any CN or BE belongs to this CNGroup (even with FORCE).
+                long[] attachedNodes = countAttachedNodesForWorkerGroup(gsm, current.getId(), target.getWorkerGroupId());
+                if (attachedNodes[0] > 0L || attachedNodes[1] > 0L) {
+                    List<String> blockers = new ArrayList<>();
+                    if (attachedNodes[0] > 0L) {
+                        blockers.add(attachedNodes[0] + " compute node(s)");
+                    }
+                    if (attachedNodes[1] > 0L) {
+                        blockers.add(attachedNodes[1] + " backend(s)");
+                    }
+                    throw new DdlException("Cannot drop CNGroup '" + cgName + "' in warehouse '" + whName
+                            + "' because it still has attached nodes: " + String.join(", ", blockers));
+                }
+
+                // Without FORCE, reject while target group has pending or running query slots.
+                if (!stmt.isSetForce()) {
+                    long activeSlots = countActiveQuerySlotsForWorkerGroup(gsm, current.getId(), target.getWorkerGroupId());
+                    if (activeSlots > 0L) {
+                        throw new DdlException("Cannot drop CNGroup '" + cgName + "' in warehouse '" + whName
+                                + "' because it still has " + activeSlots + " active/queued query slot(s)");
+                    }
+                }
+
+                ManagedWarehouse updated = current.withDroppedCNGroup(target.getName(), System.currentTimeMillis());
+                gsm.getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
+                        obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+            }
+
+            StarOSAgent starOSAgent = gsm.getStarOSAgent();
+            if (starOSAgent != null && target.getWorkerGroupId() >= 0L) {
+                try {
+                    starOSAgent.deleteWorkerGroup(target.getWorkerGroupId());
+                } catch (Throwable t) {
+                    LOG.warn("Best-effort deleteWorkerGroup({}) failed after DROP CNGROUP '{}' in warehouse '{}'",
+                            target.getWorkerGroupId(), target.getName(), whName, t);
+                }
+            }
+            LOG.info("Dropped CNGroup '{}' (id={}, workerGroupId={}) from warehouse '{}' (id={})",
+                    target.getName(), target.getId(), target.getWorkerGroupId(), whName, current.getId());
+        }
+    }
+
+    @Override
+    public void enableCnGroup(EnableDisableCnGroupStmt stmt) throws DdlException {
+        requireSharedDataMode();
+        String whName = requireValidWarehouseName(stmt == null ? null : stmt.getWarehouseName());
+        String cgName = requireValidCNGroupName(stmt == null ? null : stmt.getCnGroupName());
+
+        synchronized (ddlLock) {
+            ManagedWarehouse current = requireManagedWarehouseForMutation(whName, "enable CNGroup in");
+            CNGroupMeta target = current.getCNGroupByName(cgName);
+            if (target == null) {
+                throw ddlException(ErrorCode.ERR_UNKNOWN_CNGROUP, cgName);
+            }
+            if (target.isEnabled()) {
+                return;
+            }
+            ManagedWarehouse updated = current.withCNGroupEnabled(target.getName(), true, System.currentTimeMillis());
+            GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
+                    obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+            LOG.info("Enabled CNGroup '{}' (id={}, workerGroupId={}) in warehouse '{}' (id={})",
+                    target.getName(), target.getId(), target.getWorkerGroupId(), whName, current.getId());
+        }
+    }
+
+    @Override
+    public void disableCnGroup(EnableDisableCnGroupStmt stmt) throws DdlException {
+        requireSharedDataMode();
+        String whName = requireValidWarehouseName(stmt == null ? null : stmt.getWarehouseName());
+        String cgName = requireValidCNGroupName(stmt == null ? null : stmt.getCnGroupName());
+
+        synchronized (ddlLock) {
+            ManagedWarehouse current = requireManagedWarehouseForMutation(whName, "disable CNGroup in");
+            if (isDefaultCNGroupName(cgName)) {
+                throw new DdlException("Cannot disable " + CNGroupMeta.DEFAULT_CNGROUP_NAME);
+            }
+            CNGroupMeta target = current.getCNGroupByName(cgName);
+            if (target == null) {
+                throw ddlException(ErrorCode.ERR_UNKNOWN_CNGROUP, cgName);
+            }
+            if (target.isPrimary()) {
+                throw new DdlException("Cannot disable " + CNGroupMeta.DEFAULT_CNGROUP_NAME);
+            }
+            if (!target.isEnabled()) {
+                return;
+            }
+            ManagedWarehouse updated = current.withCNGroupEnabled(target.getName(), false, System.currentTimeMillis());
+            GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
+                    obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+            LOG.info("Disabled CNGroup '{}' (id={}, workerGroupId={}) in warehouse '{}' (id={})",
+                    target.getName(), target.getId(), target.getWorkerGroupId(), whName, current.getId());
+        }
+    }
+
+    @Override
+    public void alterCnGroup(AlterCnGroupStmt stmt) throws DdlException {
+        requireSharedDataMode();
+        String whName = requireValidWarehouseName(stmt == null ? null : stmt.getWarehouseName());
+        String cgName = requireValidCNGroupName(stmt == null ? null : stmt.getCnGroupName());
+
+        synchronized (ddlLock) {
+            ManagedWarehouse current = requireManagedWarehouseForMutation(whName, "alter CNGroup in");
+            CNGroupMeta target = current.getCNGroupByName(cgName);
+            if (target == null) {
+                throw ddlException(ErrorCode.ERR_UNKNOWN_CNGROUP, cgName);
+            }
+            boolean isPrimary = isDefaultCNGroupName(target.getName());
+            Map<String, String> updates = stmt.getProperties();
+            Map<String, String> mergedProps = WarehousePropertyValidator.validateAlterCNGroupProperties(
+                    target.getProperties(), updates, isPrimary);
+            String newComment = updates != null && updates.containsKey(WarehousePropertyValidator.PROP_COMMENT)
+                    ? updates.get(WarehousePropertyValidator.PROP_COMMENT)
+                    : null;
+
+            int oldReplica = target.getProperty(WarehousePropertyValidator.PROP_REPLICA_NUM).isPresent()
+                    ? parseReplicaNum(target.getProperties())
+                    : parseReplicaNum(current.getProperties());
+            long targetWgId = target.getWorkerGroupId();
+            StarOSAgent starOSAgent = null;
+            boolean updatedStarMgrReplica = false;
+            if (!isPrimary && updates != null && updates.containsKey(WarehousePropertyValidator.PROP_REPLICA_NUM)) {
+                int newReplica = parseReplicaNum(mergedProps);
+                if (newReplica != oldReplica && targetWgId >= 0L) {
+                    starOSAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
+                    if (starOSAgent == null) {
+                        throw new DdlException("StarOSAgent is not initialized");
+                    }
+                    starOSAgent.updateWorkerGroup(targetWgId, newReplica);
+                    updatedStarMgrReplica = true;
+                }
+            }
+
+            ManagedWarehouse updated = current.withAlteredCNGroup(
+                    target.getName(), mergedProps, newComment, System.currentTimeMillis());
+            try {
+                GlobalStateMgr.getCurrentState().getEditLog().logJsonObject(OperationType.OP_ALTER_WAREHOUSE, updated,
+                        obj -> applyAlterWarehouse(obj instanceof Warehouse w ? w : updated));
+            } catch (Throwable t) {
+                if (updatedStarMgrReplica && starOSAgent != null && targetWgId >= 0L) {
+                    try {
+                        starOSAgent.updateWorkerGroup(targetWgId, oldReplica);
+                    } catch (Throwable revertError) {
+                        LOG.warn("Failed to revert StarMgr replica_num to {} for worker group {} after EditLog failure",
+                                oldReplica, targetWgId, revertError);
+                    }
+                }
+                throw t;
+            }
+            LOG.info("Altered CNGroup '{}' (id={}, workerGroupId={}) in warehouse '{}' (id={})",
+                    target.getName(), target.getId(), targetWgId, whName, current.getId());
         }
     }
 
@@ -449,6 +740,97 @@ public class MultiWarehouseManager extends WarehouseManager {
         try (LockCloseable ignored = new LockCloseable(rwLock.readLock())) {
             return new HashSet<>(nameToWh.keySet());
         }
+    }
+
+    @Override
+    public boolean hasMultipleCNGroups(long warehouseId) {
+        Warehouse wh = getWarehouseAllowNull(warehouseId);
+        return wh instanceof ManagedWarehouse mw && mw.hasMultipleCNGroups();
+    }
+
+    @Override
+    public String getComputeResourceName(ComputeResource computeResource) {
+        ComputeResource unwrapped = unwrapIfInitialized(computeResource);
+        if (unwrapped instanceof CNGroupComputeResource cgr) {
+            return cgr.getCnGroupName();
+        }
+        return "";
+    }
+
+    @Override
+    public String getWarehouseComputeResourceName(ComputeResource computeResource) {
+        if (!RunMode.isSharedDataMode() || computeResource == null) {
+            return "";
+        }
+        try {
+            Warehouse warehouse = getWarehouse(computeResource.getWarehouseId());
+            String whName = warehouse.getName();
+            ComputeResource unwrapped = unwrapIfInitialized(computeResource);
+            if (unwrapped instanceof CNGroupComputeResource cgr) {
+                return whName + "(" + cgr.getCnGroupName() + ")";
+            }
+            return whName;
+        } catch (Exception e) {
+            LOG.warn("Failed to get warehouse name for computeResource: {}", computeResource, e);
+            return "";
+        }
+    }
+
+    /**
+     * Records an optimistic per-FE in-flight read query against {@code workerGroupId} for {@code ctx}.
+     * If {@code ctx} already had a prior in-flight binding, releases the previous binding first.
+     */
+    public void recordInFlightComputeResource(ConnectContext ctx, long workerGroupId) {
+        if (ctx == null || workerGroupId < 0L) {
+            return;
+        }
+        contextInFlightWorkerGroup.compute(ctx, (k, prevWgId) -> {
+            if (prevWgId != null) {
+                if (prevWgId == workerGroupId) {
+                    return prevWgId;
+                }
+                decrementInFlight(prevWgId);
+            }
+            inFlightByWorkerGroup.computeIfAbsent(workerGroupId, id -> new AtomicInteger()).incrementAndGet();
+            return workerGroupId;
+        });
+    }
+
+    @Override
+    public void releaseInFlightComputeResource(ConnectContext ctx) {
+        if (ctx == null) {
+            return;
+        }
+        contextInFlightWorkerGroup.computeIfPresent(ctx, (k, wgId) -> {
+            decrementInFlight(wgId);
+            return null;
+        });
+    }
+
+    public int getInFlightCount(long workerGroupId) {
+        if (workerGroupId < 0L) {
+            return 0;
+        }
+        AtomicInteger counter = inFlightByWorkerGroup.get(workerGroupId);
+        return counter == null ? 0 : Math.max(0, counter.get());
+    }
+
+    private void decrementInFlight(long workerGroupId) {
+        AtomicInteger counter = inFlightByWorkerGroup.get(workerGroupId);
+        if (counter != null) {
+            counter.updateAndGet(v -> Math.max(0, v - 1));
+        }
+    }
+
+    private static ComputeResource unwrapIfInitialized(ComputeResource computeResource) {
+        ComputeResource current = computeResource;
+        while (current instanceof LazyComputeResource lcr) {
+            if (!lcr.isInitialized()) {
+                return null;
+            }
+            current = lcr.get();
+        }
+        return current;
     }
 
     @Override
@@ -590,6 +972,7 @@ public class MultiWarehouseManager extends WarehouseManager {
             idToWh.put(wh.getId(), wh);
             nameToWh.put(wh.getName(), wh);
         }
+        cleanupDroppedCNGroups(previous, wh);
         notifyAlterListeners(previous, wh);
     }
 
@@ -610,17 +993,39 @@ public class MultiWarehouseManager extends WarehouseManager {
         if (removed == null) {
             return;
         }
-        if (computeResourceProvider instanceof MultiWarehouseComputeResourceProvider provider) {
-            for (long wgId : removed.getWorkerGroupIds()) {
+        for (long wgId : removed.getWorkerGroupIds()) {
+            inFlightByWorkerGroup.remove(wgId);
+            if (computeResourceProvider instanceof MultiWarehouseComputeResourceProvider provider) {
                 provider.invalidateWorkerGroupCache(wgId);
             }
         }
+        if (computeResourceProvider instanceof MultiWarehouseComputeResourceProvider provider) {
+            provider.invalidateWarehouse(removed.getId());
+        }
         notifyListeners(listener -> listener.onDropWarehouse(removed));
+    }
+
+    private void cleanupDroppedCNGroups(Warehouse previous, Warehouse updated) {
+        if (!(previous instanceof ManagedWarehouse prevWh) || !(updated instanceof ManagedWarehouse nextWh)) {
+            return;
+        }
+        Map<Long, CNGroupMeta> nextById = nextWh.getCnGroups();
+        for (CNGroupMeta prevCg : prevWh.getCnGroups().values()) {
+            if (prevCg != null && !nextById.containsKey(prevCg.getId())) {
+                inFlightByWorkerGroup.remove(prevCg.getWorkerGroupId());
+                if (computeResourceProvider instanceof MultiWarehouseComputeResourceProvider provider) {
+                    provider.invalidateWorkerGroupCache(prevCg.getWorkerGroupId());
+                }
+            }
+        }
     }
 
     private void notifyAlterListeners(Warehouse previous, Warehouse updated) {
         if (previous == null) {
             return;
+        }
+        if (previous instanceof ManagedWarehouse prevWh && updated instanceof ManagedWarehouse nextWh) {
+            diffAndNotifyCNGroups(prevWh, nextWh);
         }
         if (previous.isAvailable() == updated.isAvailable()) {
             notifyListeners(listener -> {
@@ -642,6 +1047,48 @@ public class MultiWarehouseManager extends WarehouseManager {
                     ext.onResumeWarehouse(updated);
                 }
             });
+        }
+    }
+
+    private void diffAndNotifyCNGroups(ManagedWarehouse prevWh, ManagedWarehouse nextWh) {
+        Map<Long, CNGroupMeta> prevById = prevWh.getCnGroups();
+        Map<Long, CNGroupMeta> nextById = nextWh.getCnGroups();
+
+        for (CNGroupMeta prevCg : prevWh.getOrderedCNGroups()) {
+            if (!nextById.containsKey(prevCg.getId())) {
+                notifyListeners(listener -> {
+                    if (listener instanceof ExtendedWarehouseEventListener ext) {
+                        ext.onDropCNGroup(nextWh, prevCg);
+                    } else {
+                        listener.onDropCNGroup(nextWh, prevCg.getWorkerGroupId());
+                    }
+                });
+            }
+        }
+
+        for (CNGroupMeta nextCg : nextWh.getOrderedCNGroups()) {
+            CNGroupMeta prevCg = prevById.get(nextCg.getId());
+            if (prevCg == null) {
+                notifyListeners(listener -> {
+                    if (listener instanceof ExtendedWarehouseEventListener ext) {
+                        ext.onCreateCNGroup(nextWh, nextCg);
+                    } else {
+                        listener.onCreateCNGroup(nextWh, nextCg.getWorkerGroupId());
+                    }
+                });
+            } else if (!prevCg.isEnabled() && nextCg.isEnabled()) {
+                notifyListeners(listener -> {
+                    if (listener instanceof ExtendedWarehouseEventListener ext) {
+                        ext.onEnableCNGroup(nextWh, nextCg);
+                    }
+                });
+            } else if (prevCg.isEnabled() && !nextCg.isEnabled()) {
+                notifyListeners(listener -> {
+                    if (listener instanceof ExtendedWarehouseEventListener ext) {
+                        ext.onDisableCNGroup(nextWh, nextCg);
+                    }
+                });
+            }
         }
     }
 
@@ -794,14 +1241,65 @@ public class MultiWarehouseManager extends WarehouseManager {
         return new long[] {cnCount, beCount};
     }
 
+    private static long[] countAttachedNodesForWorkerGroup(GlobalStateMgr gsm, long warehouseId, long workerGroupId) {
+        NodeMgr nodeMgr = gsm == null ? null : gsm.getNodeMgr();
+        SystemInfoService clusterInfo = nodeMgr == null ? null : nodeMgr.getClusterInfo();
+        if (clusterInfo == null) {
+            return new long[] {0L, 0L};
+        }
+        long cnCount = 0L;
+        long beCount = 0L;
+        for (ComputeNode node : clusterInfo.backendAndComputeNodeStream().toList()) {
+            if (node != null && node.getWarehouseId() == warehouseId && node.getWorkerGroupId() == workerGroupId) {
+                if (node instanceof com.starrocks.system.Backend) {
+                    beCount++;
+                } else {
+                    cnCount++;
+                }
+            }
+        }
+        return new long[] {cnCount, beCount};
+    }
+
     private static long countActiveQuerySlots(GlobalStateMgr gsm, long warehouseId) {
-        com.starrocks.qe.scheduler.slot.BaseSlotManager slotManager = gsm == null ? null : gsm.getSlotManager();
+        BaseSlotManager slotManager = gsm == null ? null : gsm.getSlotManager();
         if (slotManager == null) {
             return 0L;
         }
-        com.starrocks.qe.scheduler.slot.BaseSlotTracker tracker = slotManager.getSlotTracker(warehouseId);
+        BaseSlotTracker tracker = slotManager.getSlotTracker(warehouseId);
         if (tracker == null) {
             return 0L;
+        }
+        return tracker.getCurrentCurrency() + tracker.getQueuePendingLength();
+    }
+
+    private static long countActiveQuerySlotsForWorkerGroup(GlobalStateMgr gsm, long warehouseId, long workerGroupId) {
+        BaseSlotManager slotManager = gsm == null ? null : gsm.getSlotManager();
+        if (slotManager == null) {
+            return 0L;
+        }
+        List<TCNGroupLoadInfo> loads = slotManager.getCNGroupLoadInfos(warehouseId);
+        if (loads != null && !loads.isEmpty()) {
+            for (TCNGroupLoadInfo info : loads) {
+                if (info != null && info.isSetWorker_group_id() && info.getWorker_group_id() == workerGroupId) {
+                    long running = info.isSetRunning_queries() ? info.getRunning_queries() : 0L;
+                    long pending = info.isSetPending_queries() ? info.getPending_queries() : 0L;
+                    return running + pending;
+                }
+            }
+        }
+        BaseSlotTracker tracker = slotManager.getSlotTracker(warehouseId);
+        if (tracker == null) {
+            return 0L;
+        }
+        Collection<LogicalSlot> slots = tracker.getSlots();
+        if (slots != null && !slots.isEmpty()) {
+            return slots.stream()
+                    .filter(s -> s != null
+                            && s.getWorkerGroupId() == workerGroupId
+                            && s.getState() != LogicalSlot.State.RELEASED
+                            && s.getState() != LogicalSlot.State.CANCELLED)
+                    .count();
         }
         return tracker.getCurrentCurrency() + tracker.getQueuePendingLength();
     }
@@ -1048,6 +1546,14 @@ public class MultiWarehouseManager extends WarehouseManager {
         return Integer.parseInt(raw);
     }
 
+    private static int parseMinRoutableNodes(Map<String, String> properties) {
+        String raw = properties == null ? null : properties.get(WarehousePropertyValidator.PROP_MIN_ROUTABLE_NODES);
+        if (Strings.isNullOrEmpty(raw)) {
+            return WarehousePropertyValidator.DEFAULT_MIN_ROUTABLE_NODES;
+        }
+        return Integer.parseInt(raw);
+    }
+
     private static void requireSharedDataMode() throws DdlException {
         if (!RunMode.isSharedDataMode()) {
             throw ddlException(ErrorCode.ERR_NOT_SUPPORTED_STATEMENT_IN_SHARED_NOTHING_MODE);
@@ -1061,9 +1567,22 @@ public class MultiWarehouseManager extends WarehouseManager {
         return name;
     }
 
+    private static String requireValidCNGroupName(String name) throws DdlException {
+        if (Strings.isNullOrEmpty(name)) {
+            throw ddlException(ErrorCode.ERR_INVALID_CNGROUP_NAME);
+        }
+        return name;
+    }
+
     private static void validateWarehouseNameFormat(String name) throws DdlException {
         if (name.length() > FeNameFormat.MAX_COMMON_NAME_LENGTH || !name.matches(FeNameFormat.COMMON_NAME_REGEX)) {
             throw ddlException(ErrorCode.ERR_WRONG_NAME_FORMAT, "warehouse", name);
+        }
+    }
+
+    private static void validateCNGroupNameFormat(String name) throws DdlException {
+        if (name.length() > FeNameFormat.MAX_COMMON_NAME_LENGTH || !name.matches(FeNameFormat.COMMON_NAME_REGEX)) {
+            throw ddlException(ErrorCode.ERR_WRONG_NAME_FORMAT, "cngroup", name);
         }
     }
 
@@ -1075,6 +1594,10 @@ public class MultiWarehouseManager extends WarehouseManager {
 
     private static boolean isDefaultWarehouseName(String name) {
         return DEFAULT_WAREHOUSE_NAME.equalsIgnoreCase(name);
+    }
+
+    private static boolean isDefaultCNGroupName(String name) {
+        return CNGroupMeta.DEFAULT_CNGROUP_NAME.equalsIgnoreCase(name);
     }
 
     private static DdlException ddlException(ErrorCode errorCode, Object... objs) {

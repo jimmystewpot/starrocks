@@ -41,6 +41,7 @@ import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.NodeMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.warehouse.AlterWarehouseStmt;
@@ -48,6 +49,12 @@ import com.starrocks.sql.ast.warehouse.CreateWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.DropWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.ResumeWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.SuspendWarehouseStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.EnableDisableCnGroupStmt;
+import com.starrocks.system.ComputeNode;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import org.junit.jupiter.api.AfterEach;
@@ -464,6 +471,191 @@ public class MultiWarehousePersistenceTest {
 
         assertThat(survivorEvents).containsExactly("create", "suspend", "resume", "drop");
         assertThat(servingMgr.warehouseExists("wh_resilient")).isFalse();
+    }
+
+    @Test
+    public void testMultiCNGroupReplayDiffCheckpointAndCleanRollback(@TempDir Path tempDir) throws Exception {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        Path bdbDir = tempDir.resolve("bdb_cngroup");
+        Files.createDirectories(bdbDir);
+        String hostPort = "127.0.0.1:" + port;
+
+        TestableBDBEnvironment bdbEnv = new TestableBDBEnvironment(
+                bdbDir.toFile(), "fe_cg_node", hostPort, hostPort, true);
+        bdbEnv.setupEnv(true);
+        BDBJEJournal journal = new BDBJEJournal(bdbEnv);
+        journal.open();
+        BlockingQueue<JournalTask> journalQueue = new ArrayBlockingQueue<>(1024);
+        JournalWriter writer = new JournalWriter(journal, journalQueue);
+        writer.init(0L);
+        writer.startDaemon();
+
+        try {
+            EditLog editLog = new EditLog(journalQueue);
+            MultiWarehouseManager leaderMgr = new MultiWarehouseManager();
+            leaderMgr.initDefaultWarehouse();
+
+            SystemInfoService systemInfoService = new SystemInfoService();
+            NodeMgr nodeMgr = Mockito.mock(NodeMgr.class);
+            Mockito.when(nodeMgr.getClusterInfo()).thenReturn(systemInfoService);
+
+            AtomicLong nextId = new AtomicLong(2000L);
+            AtomicLong nextWgId = new AtomicLong(9000L);
+            Mockito.when(gsm.getEditLog()).thenReturn(editLog);
+            Mockito.when(gsm.getWarehouseMgr()).thenReturn(leaderMgr);
+            Mockito.when(gsm.getNodeMgr()).thenReturn(nodeMgr);
+            Mockito.when(gsm.getNextId()).thenAnswer(inv -> nextId.incrementAndGet());
+            Mockito.when(starOSAgent.createWorkerGroup(Mockito.anyString(), Mockito.anyInt()))
+                    .thenAnswer(inv -> nextWgId.incrementAndGet());
+
+            // Leader creates warehouse + burst CNGroup (priority=10 < default 100), disables, alters, enables, disables
+            leaderMgr.createWarehouse(new CreateWarehouseStmt(
+                    false, "wh_multi", Map.of("size", "x4", "replica_num", "2"), "multi"));
+            leaderMgr.createCnGroup(new CreateCnGroupStmt(
+                    false, "wh_multi", "cg_burst_1", "burst", Map.of("priority", "10", "min_routable_nodes", "2")));
+            leaderMgr.disableCnGroup(new EnableDisableCnGroupStmt("wh_multi", "cg_burst_1", false));
+            long disabledTs1 = ((ManagedWarehouse) leaderMgr.getWarehouse("wh_multi"))
+                    .getCNGroupByName("cg_burst_1").getDisabledTimeMs();
+            assertThat(disabledTs1).isGreaterThan(0L);
+
+            leaderMgr.alterCnGroup(new AlterCnGroupStmt("wh_multi", "cg_burst_1", Map.of("comment", "draining")));
+            assertThat(((ManagedWarehouse) leaderMgr.getWarehouse("wh_multi"))
+                    .getCNGroupByName("cg_burst_1").getDisabledTimeMs()).isEqualTo(disabledTs1);
+
+            leaderMgr.enableCnGroup(new EnableDisableCnGroupStmt("wh_multi", "cg_burst_1", true));
+            assertThat(((ManagedWarehouse) leaderMgr.getWarehouse("wh_multi"))
+                    .getCNGroupByName("cg_burst_1").getDisabledTimeMs()).isZero();
+
+            Thread.sleep(5L);
+            leaderMgr.disableCnGroup(new EnableDisableCnGroupStmt("wh_multi", "cg_burst_1", false));
+            ManagedWarehouse leaderBeforeDrop = (ManagedWarehouse) leaderMgr.getWarehouse("wh_multi");
+            long disabledTs2 = leaderBeforeDrop.getCNGroupByName("cg_burst_1").getDisabledTimeMs();
+            assertThat(disabledTs2).isGreaterThan(0L);
+            long primaryWgId = leaderBeforeDrop.getPrimaryWorkerGroupId();
+            long burstWgId = leaderBeforeDrop.getCNGroupByName("cg_burst_1").getWorkerGroupId();
+            assertThat(leaderBeforeDrop.getWorkerGroupIds()).containsExactly(primaryWgId, burstWgId);
+
+            // Checkpoint save/load round-trip with 2 CNGroups preserves primary-first ordering and disabledTimeMs
+            ByteArrayOutputStream ckptOut = new ByteArrayOutputStream();
+            ImageWriter ckptWriter = new ImageWriter(tempDir.toString(), 10L);
+            ckptWriter.setOutputStream(ckptOut);
+            leaderMgr.save(ckptWriter);
+            ckptWriter.getDataOutputStream().flush();
+
+            MultiWarehouseManager loadedMgr = new MultiWarehouseManager();
+            try (JsonReader jsonReader = new JsonReader(
+                    new InputStreamReader(new ByteArrayInputStream(ckptOut.toByteArray()), StandardCharsets.UTF_8))) {
+                SRMetaBlockReader reader = new SRMetaBlockReaderV2(jsonReader);
+                loadedMgr.load(reader);
+                reader.close();
+            }
+            ManagedWarehouse loadedWh = (ManagedWarehouse) loadedMgr.getWarehouse("wh_multi");
+            assertThat(loadedWh).isEqualTo(leaderBeforeDrop);
+            assertThat(loadedMgr.hasMultipleCNGroups(loadedWh.getId())).isTrue();
+            assertThat(loadedWh.getWorkerGroupIds()).containsExactly(primaryWgId, burstWgId);
+            assertThat(loadedWh.getCNGroupByName("cg_burst_1").isEnabled()).isFalse();
+            assertThat(loadedWh.getCNGroupByName("cg_burst_1").getDisabledTimeMs()).isEqualTo(disabledTs2);
+
+            // Clean rollback sequence: attach burst CN -> drop burst CN -> drop burst CNGroup -> drop warehouse
+            ComputeNode burstCn = new ComputeNode(9501L, "10.30.0.1", 9050);
+            burstCn.setWarehouseId(leaderBeforeDrop.getId());
+            burstCn.setWorkerGroupId(burstWgId);
+            systemInfoService.addComputeNode(burstCn);
+            systemInfoService.dropComputeNode(burstCn);
+
+            leaderMgr.dropCnGroup(new DropCnGroupStmt(false, "wh_multi", "cg_burst_1", false));
+            leaderMgr.dropWarehouse(new DropWarehouseStmt(false, "wh_multi"));
+
+            // Replay all BDBJE journal entries onto Follower and verify exact listener diff callbacks
+            MultiWarehouseManager followerMgr = new MultiWarehouseManager();
+            followerMgr.initDefaultWarehouse();
+            List<String> followerEvents = new ArrayList<>();
+            followerMgr.getWarehouseListeners().add(new ExtendedWarehouseEventListener() {
+                @Override
+                public void onCreateWarehouse(Warehouse wh) {
+                    followerEvents.add("createWh:" + wh.getName());
+                }
+
+                @Override
+                public void onDropWarehouse(Warehouse wh) {
+                    followerEvents.add("dropWh:" + wh.getName());
+                }
+
+                @Override
+                public void onCreateCNGroup(Warehouse wh, long workerGroupId) {
+                }
+
+                @Override
+                public void onDropCNGroup(Warehouse wh, long workerGroupId) {
+                }
+
+                @Override
+                public void onAlterWarehouse(Warehouse wh) {
+                    followerEvents.add("alterWh:" + wh.getName());
+                }
+
+                @Override
+                public void onCreateCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    followerEvents.add("createCG:" + cg.getName());
+                }
+
+                @Override
+                public void onDropCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    followerEvents.add("dropCG:" + cg.getName());
+                }
+
+                @Override
+                public void onEnableCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    followerEvents.add("enableCG:" + cg.getName());
+                }
+
+                @Override
+                public void onDisableCNGroup(Warehouse wh, CNGroupMeta cg) {
+                    followerEvents.add("disableCG:" + cg.getName());
+                }
+            });
+
+            GlobalStateMgr followerGsm = Mockito.mock(GlobalStateMgr.class);
+            Mockito.when(followerGsm.getWarehouseMgr()).thenReturn(followerMgr);
+            EditLog replayLog = new EditLog(null);
+
+            long maxJournalId = journal.getMaxJournalId();
+            JournalCursor cursor = journal.read(1L, maxJournalId);
+            try {
+                JournalEntity entity;
+                while ((entity = cursor.next()) != null) {
+                    replayLog.loadJournal(followerGsm, entity);
+                }
+            } finally {
+                cursor.close();
+            }
+
+            assertThat(followerEvents).containsExactly(
+                    "createWh:wh_multi",
+                    "createCG:cg_burst_1", "alterWh:wh_multi",
+                    "disableCG:cg_burst_1", "alterWh:wh_multi",
+                    "alterWh:wh_multi",
+                    "enableCG:cg_burst_1", "alterWh:wh_multi",
+                    "disableCG:cg_burst_1", "alterWh:wh_multi",
+                    "dropCG:cg_burst_1", "alterWh:wh_multi",
+                    "dropWh:wh_multi");
+            assertThat(followerMgr.warehouseExists("wh_multi")).isFalse();
+
+            // Clean rollback invariant: save() writes ZERO WAREHOUSE_MGR blocks
+            ByteArrayOutputStream rollbackOut = new ByteArrayOutputStream();
+            ImageWriter rollbackWriter = new ImageWriter(tempDir.toString(), 11L);
+            rollbackWriter.setOutputStream(rollbackOut);
+            leaderMgr.save(rollbackWriter);
+            rollbackWriter.getDataOutputStream().flush();
+            assertThat(rollbackOut.toByteArray()).isEmpty();
+        } finally {
+            writer.close(5000L);
+            journal.close();
+            bdbEnv.closeEnv();
+        }
     }
 
     private static class TestableBDBEnvironment extends BDBEnvironment {

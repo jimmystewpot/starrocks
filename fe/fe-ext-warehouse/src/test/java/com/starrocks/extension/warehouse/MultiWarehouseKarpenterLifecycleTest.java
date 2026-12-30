@@ -21,6 +21,7 @@ import com.staros.proto.StatusCode;
 import com.staros.proto.WorkerGroupDetailInfo;
 import com.staros.proto.WorkerInfo;
 import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReportException;
 import com.starrocks.lake.StarMgrMetaSyncer;
@@ -39,11 +40,19 @@ import com.starrocks.server.NodeMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.warehouse.CreateWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.DropWarehouseStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
+import com.starrocks.sql.ast.warehouse.cngroup.EnableDisableCnGroupStmt;
 import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.HistoricalNodeMgr;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TCNGroupLoadInfo;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.warehouse.cngroup.CRAcquireContext;
+import com.starrocks.warehouse.cngroup.CRAcquireStrategy;
+import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.LazyComputeResource;
 import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -77,8 +86,11 @@ public class MultiWarehouseKarpenterLifecycleTest {
     private boolean prevTraceHistorical;
     private long prevCacheTtlMs;
     private boolean prevEnableMultiWarehouse;
+    private long prevDrainQuietSec;
 
     private MultiWarehouseManager manager;
+    private GlobalStateMgr gsm;
+    private BaseSlotManager slotManager;
     private SystemInfoService systemInfoService;
     private HistoricalNodeMgr historicalNodeMgr;
     private StarOSAgent starOSAgent;
@@ -100,10 +112,12 @@ public class MultiWarehouseKarpenterLifecycleTest {
         prevTraceHistorical = Config.enable_trace_historical_node;
         prevCacheTtlMs = Config.warehouse_compute_node_cache_ttl_ms;
         prevEnableMultiWarehouse = Config.enable_multi_warehouse;
+        prevDrainQuietSec = Config.warehouse_cngroup_drain_quiet_sec;
 
         Config.enable_trace_historical_node = true;
         Config.warehouse_compute_node_cache_ttl_ms = 60_000L;
         Config.enable_multi_warehouse = true;
+        Config.warehouse_cngroup_drain_quiet_sec = 60L;
 
         manager = new MultiWarehouseManager();
         manager.initDefaultWarehouse();
@@ -206,14 +220,16 @@ public class MultiWarehouseKarpenterLifecycleTest {
         Mockito.when(nodeMgr.getClusterInfo()).thenReturn(systemInfoService);
 
         AtomicLong nextId = new AtomicLong(500L);
-        GlobalStateMgr gsm = Mockito.mock(GlobalStateMgr.class);
+        slotManager = Mockito.mock(BaseSlotManager.class);
+        gsm = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(gsm.isLeader()).thenReturn(true);
         Mockito.when(gsm.getWarehouseMgr()).thenReturn(manager);
         Mockito.when(gsm.getNodeMgr()).thenReturn(nodeMgr);
         Mockito.when(gsm.getHistoricalNodeMgr()).thenReturn(historicalNodeMgr);
         Mockito.when(gsm.getStarOSAgent()).thenReturn(starOSAgent);
         Mockito.when(gsm.getEditLog()).thenReturn(editLog);
         Mockito.when(gsm.getVariableMgr()).thenReturn(new VariableMgr());
-        Mockito.when(gsm.getSlotManager()).thenReturn(Mockito.mock(BaseSlotManager.class));
+        Mockito.when(gsm.getSlotManager()).thenReturn(slotManager);
         Mockito.when(gsm.getResourceUsageMonitor()).thenReturn(Mockito.mock(ResourceUsageMonitor.class));
         Mockito.when(gsm.getNextId()).thenAnswer(inv -> nextId.incrementAndGet());
 
@@ -236,6 +252,7 @@ public class MultiWarehouseKarpenterLifecycleTest {
         Config.enable_trace_historical_node = prevTraceHistorical;
         Config.warehouse_compute_node_cache_ttl_ms = prevCacheTtlMs;
         Config.enable_multi_warehouse = prevEnableMultiWarehouse;
+        Config.warehouse_cngroup_drain_quiet_sec = prevDrainQuietSec;
     }
 
     @Test
@@ -377,6 +394,139 @@ public class MultiWarehouseKarpenterLifecycleTest {
         ((MultiWarehouseComputeResourceProvider) manager.getComputeResourceProvider()).invalidateWorkerGroupCache(wgB);
         assertThat(manager.getAllComputeNodeIds(whB.getId()))
                 .containsExactlyInAnyOrder(cn2.getId(), recycledCn.getId());
+    }
+
+    @Test
+    public void testMultiCNGroupBatchScaleUpBurstSpilloverZeroErrorDrainAndPostFailoverFailClosed()
+            throws Exception {
+        // 1. Create wh_bi and ADD CNGROUP cg_burst_1 with min_routable_nodes=4
+        manager.createWarehouse(new CreateWarehouseStmt(false, "wh_bi", Map.of(), null));
+        manager.createCnGroup(new CreateCnGroupStmt(
+                false, "wh_bi", "cg_burst_1", "karpenter burst",
+                Map.of("min_routable_nodes", "4", "priority", "10")));
+        ManagedWarehouse whBi = (ManagedWarehouse) manager.getWarehouse("wh_bi");
+        long baseCgId = whBi.getCNGroupByName(CNGroupMeta.DEFAULT_CNGROUP_NAME).getId();
+        long baseWg = whBi.getPrimaryWorkerGroupId();
+        CNGroupMeta burstCg = whBi.getCNGroupByName("cg_burst_1");
+        long burstWg = burstCg.getWorkerGroupId();
+        starMgrWorkersByGroup.put(baseWg, new ArrayList<>());
+        starMgrWorkersByGroup.put(burstWg, new ArrayList<>());
+
+        // Register 1 alive primary CN
+        systemInfoService.addComputeNode("10.1.0.1", 9050, "wh_bi", "");
+        ComputeNode baseCn = systemInfoService.getComputeNodeWithHeartbeatPort("10.1.0.1", 9050);
+        baseCn.setStarletPort(9070);
+        baseCn.setAlive(true);
+        baseCn.updateResourceUsage(0, 100L, 100);
+        starOSAgent.addWorker(baseCn.getId(), "10.1.0.1:9070", baseWg);
+
+        MultiWarehouseComputeResourceProvider provider =
+                (MultiWarehouseComputeResourceProvider) manager.getComputeResourceProvider();
+        provider.invalidateWorkerGroupCache(baseWg);
+
+        // Simulate saturated base CNGroup
+        Mockito.when(slotManager.getCNGroupLoadInfos(whBi.getId())).thenReturn(List.of(
+                new TCNGroupLoadInfo().setCngroup_id(baseCgId).setWorker_group_id(baseWg)
+                        .setRunning_queries(10).setPending_queries(2).setConcurrency_limit(10),
+                new TCNGroupLoadInfo().setCngroup_id(burstCg.getId()).setWorker_group_id(burstWg)
+                        .setRunning_queries(0).setPending_queries(0).setConcurrency_limit(10)));
+
+        CRAcquireContext readCtx = CRAcquireContext.of(whBi.getId(), CRAcquireStrategy.STANDARD, null,
+                CRAcquireContext.Intent.READ_QUERY, null);
+
+        // 2. Batch scale-up: first 3 burst CNs are below min_routable_nodes=4 -> stay on primary
+        List<ComputeNode> burstNodes = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            String host = "10.1.1." + i;
+            systemInfoService.addComputeNode(host, 9050, "wh_bi", "cg_burst_1");
+            ComputeNode cn = systemInfoService.getComputeNodeWithHeartbeatPort(host, 9050);
+            cn.setStarletPort(9070);
+            cn.setAlive(true);
+            starOSAgent.addWorker(cn.getId(), host + ":9070", burstWg);
+            burstNodes.add(cn);
+        }
+        provider.invalidateWorkerGroupCache(burstWg);
+        ComputeResource beforeBatchReady = manager.acquireComputeResource(readCtx);
+        assertThat(beforeBatchReady).isExactlyInstanceOf(CNGroupComputeResource.class);
+        assertThat(((CNGroupComputeResource) beforeBatchReady).getCnGroupName())
+                .isEqualTo(CNGroupMeta.DEFAULT_CNGROUP_NAME);
+
+        // 4th burst CN joins -> min_routable_nodes=4 met -> spillover to cg_burst_1!
+        systemInfoService.addComputeNode("10.1.1.4", 9050, "wh_bi", "cg_burst_1");
+        ComputeNode cn4 = systemInfoService.getComputeNodeWithHeartbeatPort("10.1.1.4", 9050);
+        cn4.setStarletPort(9070);
+        cn4.setAlive(true);
+        starOSAgent.addWorker(cn4.getId(), "10.1.1.4:9070", burstWg);
+        burstNodes.add(cn4);
+        provider.invalidateWorkerGroupCache(burstWg);
+
+        ComputeResource burstRes = manager.acquireComputeResource(readCtx);
+        assertThat(burstRes).isExactlyInstanceOf(CNGroupComputeResource.class);
+        assertThat(((CNGroupComputeResource) burstRes).getCnGroupName()).isEqualTo("cg_burst_1");
+
+        // Wrap in initialized LazyComputeResource simulating an in-flight SELECT during planning
+        LazyComputeResource inFlightLazy = LazyComputeResource.of(whBi.getId(), () -> burstRes);
+        assertThat(inFlightLazy.get()).isSameAs(burstRes);
+
+        // 3. DISABLE CNGROUP cg_burst_1 -> in-flight query stays available (zero-error drain), new queries route to base
+        manager.disableCnGroup(new EnableDisableCnGroupStmt("wh_bi", "cg_burst_1", false));
+        assertThat(provider.isResourceAvailable(inFlightLazy)).isTrue();
+        ComputeResource afterDisable = manager.acquireComputeResource(readCtx);
+        assertThat(((CNGroupComputeResource) afterDisable).getCnGroupName())
+                .isEqualTo(CNGroupMeta.DEFAULT_CNGROUP_NAME);
+
+        // 4. DROP COMPUTE NODE rejected during drain quiet period (60s)
+        assertThatThrownBy(() -> systemInfoService.dropComputeNode("10.1.1.1", 9050, "wh_bi", "cg_burst_1"))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("quiet period");
+
+        // 5. Simulate Leader failover past quiet period BEFORE CNs deliver fresh resource usage reports:
+        //    persisted disabledTimeMs survives replay, but fresh failover CNs have isResourceUsageFresh() == false
+        ManagedWarehouse disabledWh = (ManagedWarehouse) manager.getWarehouse("wh_bi");
+        CNGroupMeta disabledBurst = disabledWh.getCNGroupByName("cg_burst_1");
+        long pastQuietMs = System.currentTimeMillis() - 120_000L;
+        CNGroupMeta agedDisabledBurst = new CNGroupMeta(
+                disabledBurst.getId(), disabledBurst.getName(), disabledBurst.getWorkerGroupId(),
+                false, disabledBurst.getCreateTime(), pastQuietMs, pastQuietMs,
+                disabledBurst.getComment(), disabledBurst.getProperties());
+        Map<Long, CNGroupMeta> replayedGroups = new LinkedHashMap<>(disabledWh.getCnGroups());
+        replayedGroups.put(agedDisabledBurst.getId(), agedDisabledBurst);
+        ManagedWarehouse failoverWh = new ManagedWarehouse(
+                disabledWh.getId(), disabledWh.getName(), disabledWh.getComment(), disabledWh.getState(),
+                disabledWh.getCreateTime(), disabledWh.getResumeTime(), pastQuietMs,
+                replayedGroups, disabledWh.getProperties());
+        manager.replayAlterWarehouse(failoverWh);
+
+        // Post-failover fail-closed: burstNodes have NOT sent resource usage reports yet (!isResourceUsageFresh())
+        // Must reject whether CNGROUP / WAREHOUSE clauses are supplied or omitted
+        assertThatThrownBy(() -> systemInfoService.dropComputeNode("10.1.1.1", 9050, "wh_bi", "cg_burst_1"))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("fresh resource usage report");
+        assertThatThrownBy(() -> systemInfoService.dropComputeNode("10.1.1.1", 9050, "", ""))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("fresh resource usage report");
+
+        // Fresh report arriving with 1 running query still rejects DROP COMPUTE NODE
+        for (ComputeNode cn : burstNodes) {
+            cn.updateResourceUsage(0, 100L, 100);
+        }
+        burstNodes.get(0).updateResourceUsage(1, 100L, 100);
+        assertThatThrownBy(() -> systemInfoService.dropComputeNode("10.1.1.2", 9050, "wh_bi", "cg_burst_1"))
+                .isInstanceOf(DdlException.class)
+                .hasMessageContaining("running queries");
+
+        // 6. All burst CNs deliver fresh report with 0 running queries -> DROP COMPUTE NODE succeeds for all 4 CNs
+        burstNodes.get(0).updateResourceUsage(0, 100L, 100);
+        for (int i = 1; i <= 4; i++) {
+            systemInfoService.dropComputeNode("10.1.1." + i, 9050, "wh_bi", "cg_burst_1");
+            assertThat(systemInfoService.getComputeNodeWithHeartbeatPort("10.1.1." + i, 9050)).isNull();
+        }
+
+        // 7. DROP CNGROUP cg_burst_1 succeeds once all burst CNs are dropped
+        manager.dropCnGroup(new DropCnGroupStmt(false, "wh_bi", "cg_burst_1", false));
+        ManagedWarehouse finalWh = (ManagedWarehouse) manager.getWarehouse("wh_bi");
+        assertThat(finalWh.getCNGroupByName("cg_burst_1")).isNull();
+        assertThat(finalWh.hasMultipleCNGroups()).isFalse();
     }
 
     private static void setField(Object target, String fieldName, Object value) throws Exception {

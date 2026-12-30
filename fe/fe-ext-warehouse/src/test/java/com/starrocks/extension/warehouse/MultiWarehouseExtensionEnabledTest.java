@@ -21,12 +21,14 @@ import com.starrocks.extension.JarScanner;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.gson.IGsonBuilderFactory;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.warehouse.Warehouse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -82,10 +84,44 @@ public class MultiWarehouseExtensionEnabledTest {
 
         assertThat(ExtensionManager.getComponent(IGsonBuilderFactory.class))
                 .isInstanceOf(MultiWarehouseGsonBuilderFactory.class);
-        assertThat(ExtensionManager.getComponent(WarehouseManager.class))
-                .isInstanceOf(MultiWarehouseManager.class);
-        assertThat(ExtensionManager.getComponent(BaseSlotManager.class))
-                .isInstanceOf(MultiWarehouseSlotManager.class);
+        CNGroupLoadSyncDaemon syncDaemon = ExtensionManager.getComponent(CNGroupLoadSyncDaemon.class);
+        assertThat(syncDaemon).isNotNull();
+
+        WarehouseManager warehouseManager = ExtensionManager.getComponent(WarehouseManager.class);
+        assertThat(warehouseManager).isInstanceOf(MultiWarehouseManager.class);
+        assertThat(warehouseManager.getComputeResourceProvider())
+                .isInstanceOf(MultiWarehouseComputeResourceProvider.class);
+        MultiWarehouseComputeResourceProvider provider =
+                (MultiWarehouseComputeResourceProvider) warehouseManager.getComputeResourceProvider();
+        assertThat(provider.getLoadSyncDaemon()).isSameAs(syncDaemon);
+
+        BaseSlotManager slotManagerComponent = ExtensionManager.getComponent(BaseSlotManager.class);
+        assertThat(slotManagerComponent).isInstanceOf(MultiWarehouseSlotManager.class);
+        MultiWarehouseSlotManager slotManager = (MultiWarehouseSlotManager) slotManagerComponent;
+
+        // Checkpoint thread must skip starting CNGroupLoadSyncDaemon
+        GlobalStateMgr mockGsm = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(mockGsm.isLeader()).thenReturn(false);
+        Mockito.when(mockGsm.isReady()).thenReturn(false);
+        Mockito.when(mockGsm.getWarehouseMgr()).thenReturn(warehouseManager);
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(mockGsm);
+            gsmStatic.when(GlobalStateMgr::getServingState).thenReturn(mockGsm);
+            gsmStatic.when(GlobalStateMgr::isCheckpointThread).thenReturn(true);
+
+            BaseSlotManager checkpointSlotMgr = ExtensionManager.getComponent(BaseSlotManager.class);
+            checkpointSlotMgr.start();
+            assertThat(syncDaemon.isRunning()).isFalse();
+
+            // Non-checkpoint FE startup wires sync age supplier and starts CNGroupLoadSyncDaemon cleanly
+            gsmStatic.when(GlobalStateMgr::isCheckpointThread).thenReturn(false);
+            assertThat(slotManager.getLoadSyncAgeMs()).isGreaterThanOrEqualTo(0L);
+            slotManager.start();
+            assertThat(syncDaemon.isRunning()).isTrue();
+        } finally {
+            syncDaemon.setStop();
+            syncDaemon.interrupt();
+        }
 
         // Verify GsonUtils.GSON initialized with MultiWarehouseGsonBuilderFactory and supports ManagedWarehouse
         ManagedWarehouse sample = ManagedWarehouse.create(
