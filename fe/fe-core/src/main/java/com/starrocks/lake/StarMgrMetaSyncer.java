@@ -22,6 +22,8 @@ import com.staros.client.StarClientException;
 import com.staros.proto.ShardGroupInfo;
 import com.staros.proto.ShardInfo;
 import com.staros.proto.StatusCode;
+import com.staros.proto.WorkerGroupDetailInfo;
+import com.staros.proto.WorkerInfo;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
@@ -31,6 +33,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.NetUtils;
@@ -45,9 +48,10 @@ import com.starrocks.proto.DeleteTabletResponse;
 import com.starrocks.rpc.BrpcProxy;
 import com.starrocks.rpc.LakeService;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.system.Backend;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.commons.lang.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -57,6 +61,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -79,11 +85,24 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             "starmgr_meta_sync_process_time_total", Metric.MetricUnit.SECONDS,
             "The total number of seconds spent on meta sync by StarMgrMetaSyncer");
 
+    @VisibleForTesting
+    static final LongCounterMetric WORKER_GROUP_DELETE_COUNTER = new LongCounterMetric(
+            "starmgr_meta_sync_worker_group_deletion_total", Metric.MetricUnit.NOUNIT,
+            "The number of orphan worker groups deleted by StarMgrMetaSyncer");
+
+    @VisibleForTesting
+    static final LongCounterMetric MISPLACED_WORKER_REMOVAL_COUNTER = new LongCounterMetric(
+            "starmgr_meta_sync_misplaced_worker_removal_total", Metric.MetricUnit.NOUNIT,
+            "The number of misplaced workers removed by StarMgrMetaSyncer");
+
     // Log a warning when getAllPartitionShardGroupId takes longer than this.
     private static final long SLOW_COLLECTION_WARN_THRESHOLD_MS = 30_000L;
 
     // make sure the metrics are registered only once
     private static final AtomicBoolean IS_METRIC_REGISTERED = new AtomicBoolean(false);
+
+    // Tracks first-seen epoch millis of StarMgr worker groups not owned by any FE warehouse.
+    private final Map<Long, Long> orphanWorkerGroupFirstSeenMs = new HashMap<>();
 
     public StarMgrMetaSyncer() {
         super("star-mgr-meta-syncer", Config.star_mgr_meta_sync_interval_sec * 1000L);
@@ -97,7 +116,14 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             MetricRepo.addMetric(SHARD_GROUP_DELETE_COUNTER);
             MetricRepo.addMetric(SHARD_DELETE_COUNTER);
             MetricRepo.addMetric(META_SYNC_PROCESS_TIME_COST_TOTAL);
+            MetricRepo.addMetric(WORKER_GROUP_DELETE_COUNTER);
+            MetricRepo.addMetric(MISPLACED_WORKER_REMOVAL_COUNTER);
         }
+    }
+
+    @Override
+    protected void onStopped() {
+        orphanWorkerGroupFirstSeenMs.clear();
     }
 
     @VisibleForTesting
@@ -438,7 +464,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             }
             // delete shard from star manager only, not considering tablet data on be/cn
             if (Config.meta_sync_force_delete_shard_meta) {
-                forceDeleteShards(groupId, starOSAgent, shardIds);
+                long workerGroupId = computeResource != null
+                        ? computeResource.getWorkerGroupId()
+                        : StarOSAgent.DEFAULT_WORKER_GROUP_ID;
+                forceDeleteShards(groupId, starOSAgent, shardIds, workerGroupId);
             } else {
                 // drop meta and data
                 long start = System.currentTimeMillis();
@@ -464,7 +493,8 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         return false;
     }
 
-    private static void forceDeleteShards(long groupId, StarOSAgent starOSAgent, List<Long> shardIds)
+    private static void forceDeleteShards(long groupId, StarOSAgent starOSAgent, List<Long> shardIds,
+                                          long workerGroupId)
             throws DdlException {
         LOG.debug("delete shards from starMgr only, shard group: {}", groupId);
         // before deleting shardIds, let's record the root directory of this shard group first
@@ -473,7 +503,7 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         long shardId = shardIds.get(0);
         try {
             // all shards have the same root directory
-            ShardInfo shardInfo = starOSAgent.getShardInfo(shardId, StarOSAgent.DEFAULT_WORKER_GROUP_ID);
+            ShardInfo shardInfo = starOSAgent.getShardInfo(shardId, workerGroupId);
             if (shardInfo != null) {
                 rootDirectory = shardInfo.getFilePath().getFullPath();
             }
@@ -489,43 +519,190 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         }
     }
 
-    // get snapshot of star mgr workers and fe backend/compute node,
-    // if worker not found in backend/compute node, remove it from star mgr
+    private static void collectFeWorkerGroupByAddr(List<? extends ComputeNode> nodes,
+                                                   Map<String, Set<Long>> feAddrToWorkerGroupIds) {
+        if (nodes == null) {
+            return;
+        }
+        for (ComputeNode node : nodes) {
+            if (node.getStarletPort() != 0) {
+                String workerAddr = NetUtils.getHostPortInAccessibleFormat(node.getHost(),
+                        node.getStarletPort());
+                feAddrToWorkerGroupIds.computeIfAbsent(workerAddr, k -> new LinkedHashSet<>())
+                        .add(node.getWorkerGroupId());
+            }
+        }
+    }
+
+    private static void collectWarehouseWorkerGroupIds(WarehouseManager warehouseMgr, Set<Long> target) {
+        if (warehouseMgr == null) {
+            return;
+        }
+        List<Warehouse> warehouses = warehouseMgr.getAllWarehouses();
+        if (warehouses == null) {
+            return;
+        }
+        for (Warehouse wh : warehouses) {
+            List<Long> ids = wh.getWorkerGroupIds();
+            if (ids != null) {
+                target.addAll(ids);
+            }
+        }
+    }
+
+    // get snapshot of star mgr workers and fe backend/compute node across all warehouses,
+    // if worker not found in backend/compute node or belongs to another worker group, remove it from star mgr
     public int deleteUnusedWorker() {
         int cnt = 0;
         try {
-            final long workerGroupId = computeResource.getWorkerGroupId();
-            List<String> workerAddresses = GlobalStateMgr.getCurrentState().getStarOSAgent().listWorkerGroupIpPort(workerGroupId);
-
-            // filter backend
-            List<Backend> backends = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackends();
-            for (Backend backend : backends) {
-                if (backend.getStarletPort() != 0) {
-                    String workerAddr = NetUtils.getHostPortInAccessibleFormat(backend.getHost(),
-                            backend.getStarletPort());
-                    workerAddresses.remove(workerAddr);
-                }
+            GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+            StarOSAgent starOSAgent = state.getStarOSAgent();
+            Set<Long> workerGroupIds = new LinkedHashSet<>();
+            collectWarehouseWorkerGroupIds(state.getWarehouseMgr(), workerGroupIds);
+            if (workerGroupIds.isEmpty()) {
+                long fallbackWgId = computeResource != null
+                        ? computeResource.getWorkerGroupId()
+                        : StarOSAgent.DEFAULT_WORKER_GROUP_ID;
+                workerGroupIds.add(fallbackWgId);
             }
 
-            // filter compute node
-            List<ComputeNode> computeNodes = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getComputeNodes();
-            for (ComputeNode computeNode : computeNodes) {
-                if (computeNode.getStarletPort() != 0) {
-                    String workerAddr = NetUtils.getHostPortInAccessibleFormat(computeNode.getHost(),
-                            computeNode.getStarletPort());
-                    workerAddresses.remove(workerAddr);
+            // Snapshot StarMgr workers BEFORE reading FE ClusterInfo so a concurrent first
+            // heartbeat (which sets starletPort != 0 before addWorker) cannot be missed.
+            Map<Long, List<WorkerInfo>> workersByGroup = new LinkedHashMap<>();
+            for (long wgId : workerGroupIds) {
+                try {
+                    List<WorkerInfo> workers = starOSAgent.listWorkerGroupWorkers(wgId);
+                    if (workers != null) {
+                        workersByGroup.put(wgId, workers);
+                    }
+                } catch (Exception e) {
+                    LOG.warn("fail to delete unused worker in group {}, {}", wgId, e.getMessage(), e);
                 }
             }
+            if (workersByGroup.isEmpty()) {
+                return 0;
+            }
 
-            for (String unusedWorkerAddress : workerAddresses) {
-                GlobalStateMgr.getCurrentState().getStarOSAgent().removeWorker(unusedWorkerAddress, workerGroupId);
-                LOG.info("unused worker {} removed from star mgr", unusedWorkerAddress);
-                cnt++;
+            Map<String, Set<Long>> feAddrToWorkerGroupIds = new HashMap<>();
+            collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getBackends(), feAddrToWorkerGroupIds);
+            collectFeWorkerGroupByAddr(state.getNodeMgr().getClusterInfo().getComputeNodes(), feAddrToWorkerGroupIds);
+
+            for (Map.Entry<Long, List<WorkerInfo>> entry : workersByGroup.entrySet()) {
+                long wgId = entry.getKey();
+                for (WorkerInfo worker : entry.getValue()) {
+                    String ipPort = worker.getIpPort();
+                    Set<Long> expectedWgIds = feAddrToWorkerGroupIds.get(ipPort);
+                    try {
+                        if (expectedWgIds == null || expectedWgIds.isEmpty()) {
+                            starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
+                            LOG.info("unused worker {} (id={}) removed from star mgr group {}",
+                                    ipPort, worker.getWorkerId(), wgId);
+                            cnt++;
+                        } else if (!expectedWgIds.contains(wgId)) {
+                            LOG.warn("misplaced worker {} (id={}) found in star mgr group {}, "
+                                            + "expected group(s) {}; removing",
+                                    ipPort, worker.getWorkerId(), wgId, expectedWgIds);
+                            starOSAgent.removeWorkerById(worker.getWorkerId(), wgId, ipPort);
+                            MISPLACED_WORKER_REMOVAL_COUNTER.increase(1L);
+                            cnt++;
+                        }
+                    } catch (Exception e) {
+                        LOG.warn("fail to remove worker {} (id={}) from group {}: {}",
+                                ipPort, worker.getWorkerId(), wgId, e.getMessage(), e);
+                    }
+                }
             }
         } catch (Exception e) {
-            LOG.warn("fail to delete unused worker, {}", e);
+            LOG.warn("fail to delete unused worker, {}", e.getMessage(), e);
         }
         return cnt;
+    }
+
+    /**
+     * Reconcile StarMgr worker groups against live FE warehouse worker groups and
+     * act on orphan worker groups after {@code warehouse_orphan_worker_group_clean_delay_sec}.
+     */
+    @VisibleForTesting
+    public int deleteUnusedWorkerGroup() {
+        String rawMode = Config.warehouse_orphan_worker_group_cleanup_mode;
+        String mode = rawMode == null ? "OFF" : rawMode.trim();
+        if (!Config.enable_multi_warehouse || "OFF".equalsIgnoreCase(mode)) {
+            orphanWorkerGroupFirstSeenMs.clear();
+            return 0;
+        }
+
+        int deletedCount = 0;
+        try {
+            GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+            StarOSAgent starOSAgent = state.getStarOSAgent();
+            // Snapshot StarMgr worker groups BEFORE reading FE warehouses so a concurrent
+            // CREATE WAREHOUSE that finishes registering in FE during the RPC is not treated as an orphan.
+            List<WorkerGroupDetailInfo> allGroups = starOSAgent.listAllWorkerGroups();
+            if (allGroups == null) {
+                return 0;
+            }
+
+            // Defer orphan evaluation if CREATE WAREHOUSE is mid-flight between StarMgr worker-group
+            // creation and FE metadata publication; preserves tracked first-seen timestamps for the next pass.
+            WarehouseManager warehouseMgr = state.getWarehouseMgr();
+            if (warehouseMgr != null && warehouseMgr.isWarehouseCreationInProgress()) {
+                LOG.info("skipping orphan worker group cleanup while warehouse creation is in progress");
+                return 0;
+            }
+
+            Set<Long> liveGroupIds = new HashSet<>();
+            liveGroupIds.add(StarOSAgent.DEFAULT_WORKER_GROUP_ID);
+            collectWarehouseWorkerGroupIds(warehouseMgr, liveGroupIds);
+
+            Set<Long> orphanGroupIds = new HashSet<>();
+            for (WorkerGroupDetailInfo group : allGroups) {
+                long wgId = group.getGroupId();
+                if (!liveGroupIds.contains(wgId)) {
+                    orphanGroupIds.add(wgId);
+                }
+            }
+
+            // Prune IDs that disappeared from StarMgr or are now owned by a live FE warehouse.
+            orphanWorkerGroupFirstSeenMs.keySet().retainAll(orphanGroupIds);
+
+            long nowMs = System.currentTimeMillis();
+            long delaySec = Math.max(0L, Config.warehouse_orphan_worker_group_clean_delay_sec);
+            long delayMs = delaySec > Long.MAX_VALUE / 1000L ? Long.MAX_VALUE : delaySec * 1000L;
+
+            for (Long wgId : orphanGroupIds) {
+                Long firstSeenMs = orphanWorkerGroupFirstSeenMs.get(wgId);
+                if (firstSeenMs == null) {
+                    orphanWorkerGroupFirstSeenMs.put(wgId, nowMs);
+                    firstSeenMs = nowMs;
+                }
+                long ageMs = nowMs - firstSeenMs;
+                if (ageMs < delayMs) {
+                    continue;
+                }
+                if ("DELETE".equalsIgnoreCase(mode)) {
+                    try {
+                        starOSAgent.deleteWorkerGroup(wgId);
+                        WORKER_GROUP_DELETE_COUNTER.increase(1L);
+                        orphanWorkerGroupFirstSeenMs.remove(wgId);
+                        deletedCount++;
+                        LOG.info("deleted orphan worker group {} from star mgr (ageMs={})", wgId, ageMs);
+                    } catch (Exception e) {
+                        LOG.warn("failed to delete orphan worker group {} from star mgr: {}",
+                                wgId, e.getMessage(), e);
+                    }
+                } else if ("LOG".equalsIgnoreCase(mode)) {
+                    LOG.warn("detected orphan worker group {} in star mgr not owned by any FE warehouse (ageMs={})",
+                            wgId, ageMs);
+                } else {
+                    LOG.warn("unknown warehouse_orphan_worker_group_cleanup_mode '{}'; "
+                                    + "skipping orphan worker group {}",
+                            mode, wgId);
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("fail to delete unused worker group, {}", e.getMessage(), e);
+        }
+        return deletedCount;
     }
 
     public void syncTableMetaAndColocationInfo() {
@@ -651,13 +828,27 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         redundantGroupToShards.keySet().removeAll(snapshotProtectedShardGroups);
 
         // try to delete data, if fail, still delete redundant shard meta in starmgr
+        ComputeResource computeResourceLocal = computeResource;
+        if (forceDeleteData && !redundantGroupToShards.isEmpty()) {
+            try {
+                ComputeResource tableResource = GlobalStateMgr.getCurrentState().getWarehouseMgr()
+                        .getBackgroundComputeResource(table.getId());
+                if (tableResource != null) {
+                    computeResourceLocal = tableResource;
+                }
+            } catch (Exception e) {
+                LOG.debug("can not get background compute resource for table {}, {}",
+                        table.getId(), e.getMessage());
+                // fallback to daemon computeResource
+            }
+        }
         Set<Long> shardToDelete = new HashSet<>();
         for (Map.Entry<Long, Set<Long>> entry : redundantGroupToShards.entrySet()) {
             if (forceDeleteData) {
                 try {
                     List<Long> shardIds = new ArrayList<>();
                     shardIds.addAll(entry.getValue());
-                    dropTabletAndDeleteShard(computeResource, shardIds, starOSAgent, table.isFileBundling(),
+                    dropTabletAndDeleteShard(computeResourceLocal, shardIds, starOSAgent, table.isFileBundling(),
                             table.isRangeDistribution());
                 } catch (Exception e) {
                     // ignore exception
@@ -726,16 +917,28 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             setInterval(newInterval);
         }
         long start = System.currentTimeMillis();
-        acquireBackgroundComputeResource();
+        boolean hasBackgroundResource = false;
+        try {
+            acquireBackgroundComputeResource();
+            hasBackgroundResource = true;
+        } catch (ErrorReportException e) {
+            LOG.warn("Failed to acquire background compute resource, skipping CN-dependent meta sync: {}",
+                    e.getMessage());
+        }
         // Shard/tablet/worker deletion is an irreversible external side effect (object-store data and
         // starMgr shards). If this node started demoting mid-cycle (the interrupt may be eaten), skip the
         // destructive phase so it cannot reap shards using this node's now-stale metadata during the
         // follower window; the re-elected leader re-runs the sync from its own durable state.
         if (isCapturedLeaseValid()) {
-            deleteUnusedShardAndShardGroup();
+            if (hasBackgroundResource) {
+                deleteUnusedShardAndShardGroup();
+            }
             deleteUnusedWorker();
+            deleteUnusedWorkerGroup();
         }
-        syncTableMetaAndColocationInfo();
+        if (hasBackgroundResource) {
+            syncTableMetaAndColocationInfo();
+        }
         long end = System.currentTimeMillis();
         META_SYNC_PROCESS_TIME_COST_TOTAL.increase((end - start) / 1000.0);
     }

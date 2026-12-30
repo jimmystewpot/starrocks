@@ -783,6 +783,62 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 説明：共有データモードの Range 分散テーブルに対するオンライン再書き込みが、あるパーティションの再書き込み `INSERT` の失敗後にそのパーティションを再試行し続ける時間の上限で、これを超えるとジョブ全体をキャンセルします。オンライン再書き込み（Range ソートキーのスキーマ変更、Range ロールアップ、またはマテリアライズドビューのソートキー再書き込み）は Alter スケジューラの 1 ティックごとに 1 パーティションずつデータを再構築するため、いずれかの `INSERT` の実行中に Compute Node が再起動またはクラッシュすると、そのパーティションだけが失敗します。この時間内であれば、ジョブは後続のティックで失敗したパーティションのみを再実行し、すでに再書き込みが完了した全パーティションをそのまま保持します。この時間を使い切ると、ジョブはキャンセルされ、直近の再書き込みエラーが報告されます。この時間は、そのパーティション自身の失敗した再試行によってのみ消費されます。各失敗は「その試行が実際に実行された時間 + 1 回の `alter_scheduler_interval_millisecond`」として計上され、ある試行の計上によってこの時間に達した時点でジョブは取り消されます。パーティションには必ず 1 回は再試行が与えられます。単一の試行だけでこの時間を超える場合でも同様です。そうでなければ、本来この時間より長く実行される再書き込みが、最初の一時的な失敗で取り消されてしまいます。パーティションが失敗ではなく待機に費やす時間——たとえば再書き込みを実行できる Compute Node が存在しない場合や、再書き込みが `COMMITTED` 済みで publish を待っている場合——はこの時間を消費せず、ジョブが別のパーティションを処理している時間も消費しません。そうした待機は代わりに `alter_table_timeout_second` によって制限されます。この値は Compute Node が復旧するまでにかかる時間より大きく設定してください。また、オンライン再書き込みが実行されている間はテーブルのコンパクションが延期されるため、`alter_table_timeout_second` よりも十分小さく保ってください。`0` に設定すると、最初の失敗でジョブをキャンセルします。
 - 導入時期：v4.2.0
 
+### `enable_multi_warehouse`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：共有データモード専用。Warehouse 拡張モジュール（`starrocks-warehouse-ext`）によるマルチ Warehouse サポートを有効にするかどうか。`false` の場合、StarRocks はデフォルトの単一 Warehouse として動作します。`true` の場合、FE は起動時にマルチ Warehouse 管理、Warehouse ごとのクエリキュー、およびメタデータ永続化を登録し、拡張機能の初期化に失敗すると起動時に即座に失敗します。この項目を変更した後は FE の再起動が必要です。
+  - **クラスター全体の一貫性**：デフォルト以外の Warehouse を作成したりマルチ Warehouse メタデータをリプレイしたりする前に、クラスター内のすべての FE（Leader、Follower、Observer）で `enable_multi_warehouse` の設定を一致させてください。
+  - **テーブル単位の Warehouse アフィニティ永続化**：コンパクションおよびテーブル単位のバックグラウンドタスクのルーティングヒントとして使用するテーブルごとの Warehouse アフィニティは、書き込みごとに EditLog へ記録されるのではなく、FE のメタデータチェックポイント時に永続化されます。チェックポイント間で FE リーダーのフェイルオーバーが発生した場合、直前のチェックポイント以降にロードされたテーブルのアフィニティは、再度ロードされるまで `default_warehouse`（または設定済みの `lake_compaction_warehouse` / `lake_background_warehouse`）へフォールバックします。
+  - **ロールバック時の注意**：永続化されたマルチ Warehouse メタデータ（デフォルト以外の Warehouse またはテーブル単位の Warehouse アフィニティ情報）がメタデータイメージに残っている状態で `enable_multi_warehouse = false` として FE を起動すると、メタデータを黙って無視するのではなくエラーで即座に起動を失敗させます。`false` に戻す場合は、事前にデフォルト以外のすべての Warehouse を削除（`DROP WAREHOUSE`）し、メタデータチェックポイントの完了を待つか手動実行して非デフォルト Warehouse のメタデータブロックがイメージに書き込まれない状態にしてから、全 FE の `fe.conf` を更新して再起動してください。
+- 導入時期：-
+
+### `warehouse_background_fallback_policy`
+
+- デフォルト：`PREFER_CONFIGURED`
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。特定のテーブルに紐づかないバックグラウンドタスク（クラスターレベルの統計情報収集やバックグラウンドデーモンのリソース取得など）が Warehouse を選択する際のポリシーを制御します。有効な値（大文字・小文字を区別しない）：
+  - `PIN_DEFAULT`：`lake_background_warehouse` の設定にかかわらず、常に `default_warehouse` を使用します。
+  - `PREFER_CONFIGURED`（デフォルト）：`lake_background_warehouse` で指定された Warehouse（空の場合は `default_warehouse`）が存在し、`RUNNING` 状態で生存しているコンピュートノードを少なくとも 1 台持つ場合はそれを使用します。利用できない場合は `default_warehouse` が利用可能であればそれにフォールバックし、それも利用できなければ Warehouse ID 順で最初に利用可能な `RUNNING` 状態の Warehouse に切り替えます。
+  - `STRICT`：`lake_background_warehouse` で指定された Warehouse（空の場合は `default_warehouse`）のみを厳密に要求し、他の Warehouse には切り替えません。指定した Warehouse が存在しない場合は `ERR_UNKNOWN_WAREHOUSE` で失敗し、停止中または生存コンピュートノードがない場合はリソース取得を一時停止して失敗（`ERR_WAREHOUSE_SUSPENDED` または `ERR_WAREHOUSE_UNAVAILABLE`）します。
+  認識できない値や空の値が指定された場合は、レート制限付きの警告ログを出力して `PREFER_CONFIGURED` にフォールバックします。テーブル単位のバックグラウンド処理およびコンパクションのルーティングには影響しません。
+- 導入時期：-
+
+### `warehouse_orphan_worker_group_cleanup_mode`
+
+- デフォルト：`LOG`
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。Leader FE 上の `StarMgrMetaSyncer` が、孤立した StarMgr ワーカーグループ（StarMgr 上に存在し、デフォルトのワーカーグループ `0` ではなく、かつ稼働中のどの FE Warehouse にも属していないワーカーグループ）を検出してから `warehouse_orphan_worker_group_clean_delay_sec` 秒以上経過した際の処理動作を制御します。有効な値（大文字・小文字を区別しない）：
+  - `OFF`：孤立ワーカーグループのチェックを無効にし、保持している初回検出タイムスタンプをクリアします。
+  - `LOG`（デフォルト）：ワーカーグループを削除せず、孤立ワーカーグループ ID と経過時間を含む警告ログを出力します。
+  - `DELETE`：StarMgr から孤立ワーカーグループを削除し、成功時に `starmgr_meta_sync_worker_group_deletion_total` メトリクスをインクリメントします。StarMgr ではシャードグループはワーカーグループではなくサービスに属するため、`deleteWorkerGroup` はワーカーグループとそのワーカー所属情報のみを直接削除します（シャードグループを理由に削除を拒否することはなく、テーブルやシャードデータを削除することもありません）。誤削除に対する安全性は、FE がデフォルトのワーカーグループ（`0`）および稼働中のすべての FE Warehouse のワーカーグループを保護することと、`warehouse_orphan_worker_group_clean_delay_sec` の猶予期間によって担保されます。
+  認識できない値が指定された場合は警告ログを出力して処理をスキップします。`enable_multi_warehouse` が `false` の場合は無効です。
+- 導入時期：-
+
+### `warehouse_orphan_worker_group_clean_delay_sec`
+
+- デフォルト：300
+- タイプ：Long
+- 単位：Seconds
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。Leader FE 上の `StarMgrMetaSyncer` が孤立 StarMgr ワーカーグループに対してアクション（`LOG` モードでのログ出力、または `DELETE` モードでの削除）を実行するまでの猶予時間（秒）。初回検出タイムスタンプは Leader FE のメモリ上に保持されるため、FE リーダーのフェイルオーバーや再起動、またはクリーンアップ無効化（`warehouse_orphan_worker_group_cleanup_mode` が `OFF` または `enable_multi_warehouse` が `false`）時にリセットされます。負の値は `0` として扱われます。
+- 導入時期：-
+
+### `warehouse_compute_node_cache_ttl_ms`
+
+- デフォルト：1000
+- タイプ：Long
+- 単位：ミリ秒
+- 変更可能：Yes
+- 説明：共有データマルチ Warehouse モード専用（`enable_multi_warehouse` が `true` の場合に有効）。`MultiWarehouseComputeResourceProvider` がワーカーグループごとに保持する StarMgr ワーカー（コンピュートノード）ID キャッシュの有効期限（TTL、ミリ秒）。キャッシュによりクエリプランニングやリソース可用性チェック時の StarMgr RPC 呼び出しを削減できますが、読み取りごとに FE 上のノード存在確認と `isAlive()` による生存チェックが実施されるため、停止またはダウンしたコンピュートノードはキャッシュ期限を待たずに即座に除外されます。また、`DROP WAREHOUSE` の実行時にも該当ワーカーグループのキャッシュエントリは明示的に無効化されます。`0` 以下の値を設定するとキャッシュが無効になり、毎回 StarMgr へ直接問い合わせます。
+- 導入時期：-
+
 ## データレイク
 
 ### `files_enable_insert_push_down_column_type`

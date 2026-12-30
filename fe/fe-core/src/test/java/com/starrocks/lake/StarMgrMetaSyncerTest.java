@@ -23,6 +23,8 @@ import com.staros.proto.S3FileStoreInfo;
 import com.staros.proto.ShardGroupInfo;
 import com.staros.proto.ShardInfo;
 import com.staros.proto.StatusCode;
+import com.staros.proto.WorkerGroupDetailInfo;
+import com.staros.proto.WorkerInfo;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.alter.MaterializedViewHandler;
 import com.starrocks.alter.SchemaChangeHandler;
@@ -46,8 +48,11 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.concurrent.lock.LockManager;
 import com.starrocks.lake.snapshot.ClusterSnapshotJob;
 import com.starrocks.lake.snapshot.ClusterSnapshotJob.ClusterSnapshotJobState;
@@ -65,16 +70,22 @@ import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.NodeMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.SharedDataStorageVolumeMgr;
 import com.starrocks.server.StorageVolumeMgr;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.transaction.GtidGenerator;
+import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import com.starrocks.warehouse.cngroup.WarehouseComputeResourceProvider;
 import mockit.Expectations;
 import mockit.Mock;
@@ -90,6 +101,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -100,6 +112,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -374,13 +387,12 @@ public class StarMgrMetaSyncerTest {
         };
         new MockUp<StarOSAgent>() {
             @Mock
-            public List<String> listWorkerGroupIpPort(long workerGroupId) {
-                List<String> addresses = new ArrayList<>();
-                addresses.add("host0:777");
-                addresses.add("host1:888");
-                addresses.add("host3:999");
-                addresses.add("host5:1000");
-                return addresses;
+            public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                return Lists.newArrayList(
+                        WorkerInfo.newBuilder().setWorkerId(1L).setIpPort("host0:777").build(),
+                        WorkerInfo.newBuilder().setWorkerId(2L).setIpPort("host1:888").build(),
+                        WorkerInfo.newBuilder().setWorkerId(3L).setIpPort("host3:999").build(),
+                        WorkerInfo.newBuilder().setWorkerId(4L).setIpPort("host5:1000").build());
             }
         };
 
@@ -2154,5 +2166,707 @@ public class StarMgrMetaSyncerTest {
         Deencapsulation.invoke(starMgrMetaSyncer, "deleteUnusedShardAndShardGroup");
 
         Config.meta_sync_force_delete_shard_meta = oldValue;
+    }
+
+    private static class TestWarehouse extends DefaultWarehouse {
+        private final List<Long> workerGroupIds;
+
+        TestWarehouse(long id, String name, List<Long> workerGroupIds) {
+            super(id, name);
+            this.workerGroupIds = workerGroupIds;
+        }
+
+        @Override
+        public List<Long> getWorkerGroupIds() {
+            return workerGroupIds;
+        }
+
+        @Override
+        public Long getAnyWorkerGroupId() {
+            return workerGroupIds.isEmpty() ? null : workerGroupIds.get(0);
+        }
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerAcrossAllWarehousesAndRecycledIp() {
+        MockedWarehouseManager whMgr = new MockedWarehouseManager();
+        whMgr.initDefaultWarehouse();
+        whMgr.addWarehouse(new TestWarehouse(1L, "wh1", Lists.newArrayList(101L)));
+        whMgr.addWarehouse(new TestWarehouse(2L, "wh2", Lists.newArrayList(102L)));
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return whMgr;
+            }
+        };
+
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public List<Backend> getBackends() {
+                Backend be0 = new Backend(10001L, "10.0.0.1", 1001);
+                be0.setStarletPort(9070);
+                be0.setWorkerGroupId(0L);
+                return Lists.newArrayList(be0);
+            }
+
+            @Mock
+            public List<ComputeNode> getComputeNodes() {
+                ComputeNode cnLive = new ComputeNode(10002L, "10.0.2.5", 1002);
+                cnLive.setStarletPort(9070);
+                cnLive.setWorkerGroupId(102L);
+                ComputeNode cnNoStarlet = new ComputeNode(10003L, "10.0.1.8", 1003);
+                cnNoStarlet.setStarletPort(0);
+                cnNoStarlet.setWorkerGroupId(101L);
+                return Lists.newArrayList(cnLive, cnNoStarlet);
+            }
+        };
+
+        List<String> removedCalls = new ArrayList<>();
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                if (workerGroupId == 0L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(1L).setIpPort("10.0.0.1:9070").build());
+                } else if (workerGroupId == 101L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(201L).setIpPort("10.0.1.4:9070").build(),
+                            WorkerInfo.newBuilder().setWorkerId(202L).setIpPort("10.0.2.5:9070").build());
+                } else if (workerGroupId == 102L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(302L).setIpPort("10.0.2.5:9070").build());
+                }
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public void removeWorkerById(long workerId, long workerGroupId, String ipPort) {
+                removedCalls.add(workerId + ":" + workerGroupId + ":" + ipPort);
+            }
+        };
+
+        long beforeMisplaced = StarMgrMetaSyncer.MISPLACED_WORKER_REMOVAL_COUNTER.getValue();
+        int removed = starMgrMetaSyncer.deleteUnusedWorker();
+        Assertions.assertEquals(2, removed);
+        Assertions.assertEquals(Set.of("201:101:10.0.1.4:9070", "202:101:10.0.2.5:9070"),
+                new HashSet<>(removedCalls));
+        Assertions.assertEquals(beforeMisplaced + 1,
+                StarMgrMetaSyncer.MISPLACED_WORKER_REMOVAL_COUNTER.getValue());
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerGroupModesAndGracePeriod() {
+        boolean savedEnable = Config.enable_multi_warehouse;
+        String savedMode = Config.warehouse_orphan_worker_group_cleanup_mode;
+        long savedDelay = Config.warehouse_orphan_worker_group_clean_delay_sec;
+
+        try {
+            MockedWarehouseManager whMgr = new MockedWarehouseManager();
+            whMgr.initDefaultWarehouse();
+            whMgr.addWarehouse(new TestWarehouse(1L, "wh1", Lists.newArrayList(101L)));
+
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return whMgr;
+                }
+            };
+
+            List<WorkerGroupDetailInfo> starMgrGroups = Lists.newArrayList(
+                    WorkerGroupDetailInfo.newBuilder().setGroupId(0L).build(),
+                    WorkerGroupDetailInfo.newBuilder().setGroupId(101L).build(),
+                    WorkerGroupDetailInfo.newBuilder().setGroupId(999L).build());
+            List<Long> deletedGroups = new ArrayList<>();
+
+            new MockUp<StarOSAgent>() {
+                @Mock
+                public List<WorkerGroupDetailInfo> listAllWorkerGroups() {
+                    return starMgrGroups;
+                }
+
+                @Mock
+                public void deleteWorkerGroup(long groupId) {
+                    deletedGroups.add(groupId);
+                }
+            };
+
+            // Disabled feature flag -> 0 deletions even with DELETE mode and 0 delay
+            Config.enable_multi_warehouse = false;
+            Config.warehouse_orphan_worker_group_cleanup_mode = "DELETE";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 0L;
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+
+            // Mode OFF -> 0 deletions
+            Config.enable_multi_warehouse = true;
+            Config.warehouse_orphan_worker_group_cleanup_mode = "OFF";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 0L;
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+
+            // Mode LOG (default) -> 0 deletions even past grace delay, tracks first-seen
+            Config.warehouse_orphan_worker_group_cleanup_mode = "LOG";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 60L;
+            Map<Long, Long> firstSeenMap = Deencapsulation.getField(
+                    starMgrMetaSyncer, "orphanWorkerGroupFirstSeenMs");
+            long beforeDeleteCounter = StarMgrMetaSyncer.WORKER_GROUP_DELETE_COUNTER.getValue();
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(firstSeenMap.containsKey(999L));
+            Assertions.assertFalse(firstSeenMap.containsKey(0L));
+            Assertions.assertFalse(firstSeenMap.containsKey(101L));
+
+            firstSeenMap.put(999L, System.currentTimeMillis() - 120_000L);
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+            Assertions.assertEquals(beforeDeleteCounter,
+                    StarMgrMetaSyncer.WORKER_GROUP_DELETE_COUNTER.getValue());
+
+            // Mode DELETE -> skipped before grace delay, deletes once expired, never deletes 0 or 101
+            firstSeenMap.clear();
+            Config.warehouse_orphan_worker_group_cleanup_mode = "DELETE";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 60L;
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+            Assertions.assertTrue(firstSeenMap.containsKey(999L));
+
+            // Disappeared orphan is pruned from tracking map
+            starMgrGroups.removeIf(g -> g.getGroupId() == 999L);
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertFalse(firstSeenMap.containsKey(999L));
+
+            // Reappears with fresh timestamp -> still skipped before grace delay
+            starMgrGroups.add(WorkerGroupDetailInfo.newBuilder().setGroupId(999L).build());
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+
+            // Past grace delay -> deletes 999 and increments WORKER_GROUP_DELETE_COUNTER
+            firstSeenMap.put(999L, System.currentTimeMillis() - 61_000L);
+            Assertions.assertEquals(1, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertEquals(Lists.newArrayList(999L), deletedGroups);
+            Assertions.assertEquals(beforeDeleteCounter + 1,
+                    StarMgrMetaSyncer.WORKER_GROUP_DELETE_COUNTER.getValue());
+            Assertions.assertFalse(firstSeenMap.containsKey(999L));
+        } finally {
+            Config.enable_multi_warehouse = savedEnable;
+            Config.warehouse_orphan_worker_group_cleanup_mode = savedMode;
+            Config.warehouse_orphan_worker_group_clean_delay_sec = savedDelay;
+        }
+    }
+
+    @Test
+    public void testRunAfterLeaseValidRunsWorkerReconciliationWhenBackgroundWarehouseUnavailable() {
+        boolean savedEnable = Config.enable_multi_warehouse;
+        String savedMode = Config.warehouse_orphan_worker_group_cleanup_mode;
+        long savedDelay = Config.warehouse_orphan_worker_group_clean_delay_sec;
+
+        try {
+            Config.enable_multi_warehouse = true;
+            Config.warehouse_orphan_worker_group_cleanup_mode = "DELETE";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 0L;
+
+            MockedWarehouseManager whMgr = new MockedWarehouseManager() {
+                @Override
+                public ComputeResource acquireComputeResource(CRAcquireContext acquireContext) {
+                    throw ErrorReportException.report(ErrorCode.ERR_WAREHOUSE_UNAVAILABLE, "default_warehouse");
+                }
+            };
+            whMgr.initDefaultWarehouse();
+            whMgr.addWarehouse(new TestWarehouse(1L, "wh1", Lists.newArrayList(101L)));
+
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return whMgr;
+                }
+            };
+
+            new MockUp<SystemInfoService>() {
+                @Mock
+                public List<Backend> getBackends() {
+                    return Collections.emptyList();
+                }
+
+                @Mock
+                public List<ComputeNode> getComputeNodes() {
+                    return Collections.emptyList();
+                }
+            };
+
+            AtomicBoolean shardCleanupCalled = new AtomicBoolean(false);
+            AtomicBoolean syncTableMetaCalled = new AtomicBoolean(false);
+            List<String> removedWorkers = new ArrayList<>();
+            List<Long> deletedWorkerGroups = new ArrayList<>();
+
+            new MockUp<LocalMetastore>() {
+                @Mock
+                public List<Long> getDbIds() {
+                    syncTableMetaCalled.set(true);
+                    return Collections.emptyList();
+                }
+            };
+
+            new MockUp<StarOSAgent>() {
+                @Mock
+                public StarOSAgent.ListShardGroupResult listShardGroup(long startGroupId) {
+                    shardCleanupCalled.set(true);
+                    return new StarOSAgent.ListShardGroupResult(Collections.emptyList(), 0L);
+                }
+
+                @Mock
+                public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                    if (workerGroupId == 101L) {
+                        return Lists.newArrayList(
+                                WorkerInfo.newBuilder().setWorkerId(501L).setIpPort("10.0.1.9:9070").build());
+                    }
+                    return Collections.emptyList();
+                }
+
+                @Mock
+                public void removeWorkerById(long workerId, long workerGroupId, String ipPort) {
+                    removedWorkers.add(workerId + ":" + workerGroupId + ":" + ipPort);
+                }
+
+                @Mock
+                public List<WorkerGroupDetailInfo> listAllWorkerGroups() {
+                    return Lists.newArrayList(
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(0L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(101L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(999L).build());
+                }
+
+                @Mock
+                public void deleteWorkerGroup(long groupId) {
+                    deletedWorkerGroups.add(groupId);
+                }
+            };
+
+            starMgrMetaSyncer.runAfterLeaseValid();
+            Assertions.assertFalse(shardCleanupCalled.get());
+            Assertions.assertFalse(syncTableMetaCalled.get());
+            Assertions.assertEquals(Lists.newArrayList("501:101:10.0.1.9:9070"), removedWorkers);
+            Assertions.assertEquals(Lists.newArrayList(999L), deletedWorkerGroups);
+        } finally {
+            Config.enable_multi_warehouse = savedEnable;
+            Config.warehouse_orphan_worker_group_cleanup_mode = savedMode;
+            Config.warehouse_orphan_worker_group_clean_delay_sec = savedDelay;
+        }
+    }
+
+    @Test
+    public void testSyncTableMetaInternalUsesPerTableBackgroundResource() throws Exception {
+        boolean savedForceDelete = Config.meta_sync_force_delete_shard_meta;
+        try {
+            new MockUp<RunMode>() {
+                @Mock
+                public static boolean isSharedDataMode() {
+                    return true;
+                }
+            };
+
+            long dbId = 100L;
+            long table1Id = 1000L;
+            long table2Id = 2000L;
+            long sgId = 444L;
+
+            Database db = new Database(dbId, "db");
+            PartitionInfo partInfo = new PartitionInfo(PartitionType.RANGE);
+            DistributionInfo distInfo = new HashDistributionInfo();
+            OlapTable table1 = new LakeTable(table1Id, "t1", new ArrayList<>(),
+                    KeysType.AGG_KEYS, partInfo, distInfo);
+            OlapTable table2 = new LakeTable(table2Id, "t2", new ArrayList<>(),
+                    KeysType.AGG_KEYS, partInfo, distInfo);
+
+            MaterializedIndex idx1 = new MaterializedIndex(300L, MaterializedIndex.IndexState.NORMAL, sgId);
+            idx1.addTablet(new LakeTablet(111L), null, false);
+            Partition p1 = new Partition(101L, 201L, "p1", idx1, distInfo);
+
+            MockedWarehouseManager whMgr = new MockedWarehouseManager() {
+                @Override
+                public ComputeResource getBackgroundComputeResource(long tblId) {
+                    if (tblId == table1Id) {
+                        return WarehouseComputeResource.of(2001L);
+                    }
+                    throw ErrorReportException.report(ErrorCode.ERR_WAREHOUSE_UNAVAILABLE, "wh2");
+                }
+            };
+            whMgr.initDefaultWarehouse();
+            whMgr.addWarehouse(new TestWarehouse(2001L, "wh1", Lists.newArrayList(101L)));
+            whMgr.addWarehouse(new TestWarehouse(2002L, "wh_fallback", Lists.newArrayList(77L)));
+
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return whMgr;
+                }
+            };
+
+            ComputeResource daemonFallback = WarehouseComputeResource.of(2002L);
+            Deencapsulation.setField(starMgrMetaSyncer, "computeResource", daemonFallback);
+
+            new Expectations(localMetastore) {
+                {
+                    localMetastore.getTable(dbId, table1Id);
+                    minTimes = 0;
+                    result = table1;
+
+                    localMetastore.getTable(dbId, table2Id);
+                    minTimes = 0;
+                    result = table2;
+
+                    localMetastore.getAllPartitionsIncludeRecycleBin((OlapTable) any);
+                    minTimes = 0;
+                    result = Lists.newArrayList(p1);
+                }
+            };
+
+            List<Long> capturedBatchWgIds = new ArrayList<>();
+            List<Long> capturedPrimaryWgIds = new ArrayList<>();
+            List<Long> capturedShardInfoWgIds = new ArrayList<>();
+            Set<Long> deletedShards = new HashSet<>();
+
+            new MockUp<StarOSAgent>() {
+                @Mock
+                public List<Long> listShard(long groupId) {
+                    return Lists.newArrayList(111L, 555L);
+                }
+
+                @Mock
+                public Map<Long, List<Long>> getAllNodeIdsByShards(List<Long> shardIds, long workerGroupId) {
+                    capturedBatchWgIds.add(workerGroupId);
+                    return Collections.emptyMap();
+                }
+
+                @Mock
+                public long getPrimaryComputeNodeIdByShard(long shardId, long workerGroupId) {
+                    capturedPrimaryWgIds.add(workerGroupId);
+                    return -1L;
+                }
+
+                @Mock
+                public void deleteShards(Set<Long> shardIds) {
+                    deletedShards.addAll(shardIds);
+                }
+
+                @Mock
+                public ShardInfo getShardInfo(long shardId, long workerGroupId) {
+                    capturedShardInfoWgIds.add(workerGroupId);
+                    return ShardInfo.newBuilder()
+                            .setShardId(shardId)
+                            .setFilePath(FilePathInfo.newBuilder().setFullPath("s3://bucket/path").build())
+                            .build();
+                }
+            };
+
+            Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, table1, true));
+            Assertions.assertEquals(Lists.newArrayList(101L), capturedBatchWgIds);
+            Assertions.assertEquals(Lists.newArrayList(101L), capturedPrimaryWgIds);
+            Assertions.assertEquals(Collections.singleton(555L), deletedShards);
+
+            capturedBatchWgIds.clear();
+            capturedPrimaryWgIds.clear();
+            deletedShards.clear();
+
+            // Exception from getBackgroundComputeResource(table2Id) falls back to daemon computeResource (77L)
+            Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, table2, true));
+            Assertions.assertEquals(Lists.newArrayList(77L), capturedBatchWgIds);
+            Assertions.assertEquals(Lists.newArrayList(77L), capturedPrimaryWgIds);
+            Assertions.assertEquals(Collections.singleton(555L), deletedShards);
+
+            // forceDeleteShards uses computeResource.getWorkerGroupId()
+            Config.meta_sync_force_delete_shard_meta = true;
+            deletedShards.clear();
+            starMgrMetaSyncer.cleanOneGroup(WarehouseComputeResource.of(2001L), sgId, starOSAgent);
+            Assertions.assertEquals(Lists.newArrayList(101L), capturedShardInfoWgIds);
+            Assertions.assertEquals(Set.of(111L, 555L), deletedShards);
+        } finally {
+            Config.meta_sync_force_delete_shard_meta = savedForceDelete;
+        }
+    }
+
+    @Test
+    public void testStartRegistersMultiWarehouseMetricsAndOnStoppedClearsTracking() {
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public boolean isReady() {
+                return false;
+            }
+        };
+        Map<Long, Long> firstSeenMap = Deencapsulation.getField(
+                starMgrMetaSyncer, "orphanWorkerGroupFirstSeenMs");
+        firstSeenMap.put(999L, 12345L);
+
+        starMgrMetaSyncer.start();
+        try {
+            Assertions.assertFalse(
+                    MetricRepo.getMetricsByName("starmgr_meta_sync_worker_group_deletion_total").isEmpty());
+            Assertions.assertFalse(
+                    MetricRepo.getMetricsByName("starmgr_meta_sync_misplaced_worker_removal_total").isEmpty());
+        } finally {
+            starMgrMetaSyncer.setStop();
+            LeaderDaemon.awaitQuiesced(Lists.newArrayList(starMgrMetaSyncer), 5000L);
+        }
+        Assertions.assertTrue(firstSeenMap.isEmpty());
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerSnapshotsStarMgrBeforeFe() {
+        MockedWarehouseManager whMgr = new MockedWarehouseManager();
+        whMgr.initDefaultWarehouse();
+        whMgr.addWarehouse(new TestWarehouse(1L, "wh1", Lists.newArrayList(101L)));
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return whMgr;
+            }
+        };
+
+        ComputeNode heartbeatingCn = new ComputeNode(10010L, "10.0.1.20", 1010);
+        heartbeatingCn.setStarletPort(0); // Not yet set before first heartbeat completes
+        heartbeatingCn.setWorkerGroupId(101L);
+
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public List<Backend> getBackends() {
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public List<ComputeNode> getComputeNodes() {
+                return Lists.newArrayList(heartbeatingCn);
+            }
+        };
+
+        List<String> removedCalls = new ArrayList<>();
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                if (workerGroupId == 101L) {
+                    // Simulate concurrent heartbeat registering starletPort during the StarMgr RPC
+                    heartbeatingCn.setStarletPort(9070);
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(601L).setIpPort("10.0.1.20:9070").build());
+                }
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public void removeWorkerById(long workerId, long workerGroupId, String ipPort) {
+                removedCalls.add(workerId + ":" + workerGroupId + ":" + ipPort);
+            }
+        };
+
+        Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorker());
+        Assertions.assertTrue(removedCalls.isEmpty());
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerFallsBackWhenComputeResourceNull() {
+        MockedWarehouseManager emptyWhMgr = new MockedWarehouseManager();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return emptyWhMgr;
+            }
+        };
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public List<Backend> getBackends() {
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public List<ComputeNode> getComputeNodes() {
+                return Collections.emptyList();
+            }
+        };
+
+        List<String> removedCalls = new ArrayList<>();
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                if (workerGroupId == StarOSAgent.DEFAULT_WORKER_GROUP_ID) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(701L).setIpPort("10.0.0.99:9070").build());
+                }
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public void removeWorkerById(long workerId, long workerGroupId, String ipPort) {
+                removedCalls.add(workerId + ":" + workerGroupId + ":" + ipPort);
+            }
+        };
+
+        Deencapsulation.setField(starMgrMetaSyncer, "computeResource", null);
+        Assertions.assertEquals(1, starMgrMetaSyncer.deleteUnusedWorker());
+        Assertions.assertEquals(Lists.newArrayList("701:0:10.0.0.99:9070"), removedCalls);
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerGroupSnapshotsStarMgrBeforeFe() {
+        boolean savedEnable = Config.enable_multi_warehouse;
+        String savedMode = Config.warehouse_orphan_worker_group_cleanup_mode;
+        long savedDelay = Config.warehouse_orphan_worker_group_clean_delay_sec;
+
+        try {
+            Config.enable_multi_warehouse = true;
+            Config.warehouse_orphan_worker_group_cleanup_mode = "DELETE";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 0L;
+
+            MockedWarehouseManager whMgr = new MockedWarehouseManager();
+            whMgr.initDefaultWarehouse();
+
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return whMgr;
+                }
+            };
+
+            List<Long> deletedGroups = new ArrayList<>();
+            new MockUp<StarOSAgent>() {
+                @Mock
+                public List<WorkerGroupDetailInfo> listAllWorkerGroups() {
+                    // Simulate concurrent CREATE WAREHOUSE registering group 505L in FE during the RPC
+                    whMgr.addWarehouse(new TestWarehouse(5L, "wh_new", Lists.newArrayList(505L)));
+                    return Lists.newArrayList(
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(0L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(505L).build());
+                }
+
+                @Mock
+                public void deleteWorkerGroup(long groupId) {
+                    deletedGroups.add(groupId);
+                }
+            };
+
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+        } finally {
+            Config.enable_multi_warehouse = savedEnable;
+            Config.warehouse_orphan_worker_group_cleanup_mode = savedMode;
+            Config.warehouse_orphan_worker_group_clean_delay_sec = savedDelay;
+        }
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerPreservesWorkerWhenMultipleNodesShareStarletAddr() {
+        // Two FE records (e.g. a Backend and a ComputeNode on different heartbeat ports)
+        // sharing the same host:starletPort across groups 100 and 200 must not cause either
+        // group's worker to be evicted as misplaced.
+        Backend be = new Backend(11L, "10.0.0.88", 9050);
+        be.setStarletPort(9070);
+        be.setWorkerGroupId(100L);
+
+        ComputeNode cn = new ComputeNode(12L, "10.0.0.88", 9051);
+        cn.setStarletPort(9070);
+        cn.setWorkerGroupId(200L);
+
+        MockedWarehouseManager whMgr = new MockedWarehouseManager();
+        whMgr.addWarehouse(new TestWarehouse(1L, "wh_a", Lists.newArrayList(100L)));
+        whMgr.addWarehouse(new TestWarehouse(2L, "wh_b", Lists.newArrayList(200L)));
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return whMgr;
+            }
+        };
+
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public List<Backend> getBackends() {
+                return Lists.newArrayList(be);
+            }
+
+            @Mock
+            public List<ComputeNode> getComputeNodes() {
+                return Lists.newArrayList(cn);
+            }
+        };
+
+        List<String> removedCalls = new ArrayList<>();
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<WorkerInfo> listWorkerGroupWorkers(long workerGroupId) {
+                if (workerGroupId == 100L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(801L).setIpPort("10.0.0.88:9070").build());
+                } else if (workerGroupId == 200L) {
+                    return Lists.newArrayList(
+                            WorkerInfo.newBuilder().setWorkerId(802L).setIpPort("10.0.0.88:9070").build());
+                }
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public void removeWorkerById(long workerId, long workerGroupId, String ipPort) {
+                removedCalls.add(workerId + ":" + workerGroupId + ":" + ipPort);
+            }
+        };
+
+        Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorker());
+        Assertions.assertTrue(removedCalls.isEmpty(), () -> "Unexpected removals: " + removedCalls);
+    }
+
+    @Test
+    public void testDeleteUnusedWorkerGroupSkipsWhileWarehouseCreationInProgress() {
+        boolean savedEnable = Config.enable_multi_warehouse;
+        String savedMode = Config.warehouse_orphan_worker_group_cleanup_mode;
+        long savedDelay = Config.warehouse_orphan_worker_group_clean_delay_sec;
+
+        try {
+            Config.enable_multi_warehouse = true;
+            Config.warehouse_orphan_worker_group_cleanup_mode = "DELETE";
+            Config.warehouse_orphan_worker_group_clean_delay_sec = 0L;
+
+            AtomicBoolean creationInProgress = new AtomicBoolean(true);
+            MockedWarehouseManager whMgr = new MockedWarehouseManager() {
+                @Override
+                public boolean isWarehouseCreationInProgress() {
+                    return creationInProgress.get();
+                }
+            };
+            whMgr.initDefaultWarehouse();
+
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return whMgr;
+                }
+            };
+
+            List<Long> deletedGroups = new ArrayList<>();
+            new MockUp<StarOSAgent>() {
+                @Mock
+                public List<WorkerGroupDetailInfo> listAllWorkerGroups() {
+                    return Lists.newArrayList(
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(0L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(606L).build(),
+                            WorkerGroupDetailInfo.newBuilder().setGroupId(707L).build());
+                }
+
+                @Mock
+                public void deleteWorkerGroup(long groupId) {
+                    deletedGroups.add(groupId);
+                }
+            };
+
+            // While CREATE WAREHOUSE is in progress, even at delay=0 nothing is deleted.
+            Assertions.assertEquals(0, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertTrue(deletedGroups.isEmpty());
+
+            // Once CREATE publishes group 606L and clears creationInProgress, only true orphan 707L is deleted.
+            whMgr.addWarehouse(new TestWarehouse(6L, "wh_created", Lists.newArrayList(606L)));
+            creationInProgress.set(false);
+            Assertions.assertEquals(1, starMgrMetaSyncer.deleteUnusedWorkerGroup());
+            Assertions.assertEquals(Lists.newArrayList(707L), deletedGroups);
+        } finally {
+            Config.enable_multi_warehouse = savedEnable;
+            Config.warehouse_orphan_worker_group_cleanup_mode = savedMode;
+            Config.warehouse_orphan_worker_group_clean_delay_sec = savedDelay;
+        }
     }
 }

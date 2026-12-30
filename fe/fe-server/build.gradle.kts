@@ -19,6 +19,7 @@ plugins {
 
 dependencies {
     implementation(project(":fe-core"))
+    implementation(project(":fe-ext-warehouse"))
 
     implementation("com.google.guava:guava")
     implementation("commons-cli:commons-cli")
@@ -36,7 +37,13 @@ tasks.jar {
 }
 
 tasks.register<Sync>("copyDependencies") {
-    from(configurations.runtimeClasspath)
+    dependsOn(":fe-ext-warehouse:jar")
+    from(configurations.runtimeClasspath) {
+        exclude("fe-ext-warehouse*.jar")
+    }
+    from(project(":fe-ext-warehouse").tasks.named("jar")) {
+        rename { "starrocks-warehouse-ext.jar" }
+    }
     into("${layout.buildDirectory.get()}/lib")
 }
 

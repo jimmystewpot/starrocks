@@ -45,6 +45,10 @@ under the License.
             <artifactId>fe-core</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.starrocks</groupId>
+            <artifactId>fe-ext-warehouse</artifactId>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <scope>test</scope>
@@ -98,6 +102,27 @@ under the License.
                             <skip>${skip.plugin}</skip>
                             <!-- exclude test only jars(junit&mysql-connector), GPL jar(mysql-connector) must be excluded in release package -->
                             <includeScope>runtime</includeScope>
+                            <excludeArtifactIds>fe-ext-warehouse</excludeArtifactIds>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>copy-warehouse-ext</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>com.starrocks</groupId>
+                                    <artifactId>fe-ext-warehouse</artifactId>
+                                    <version>${project.version}</version>
+                                    <outputDirectory>${project.build.directory}/lib</outputDirectory>
+                                    <destFileName>starrocks-warehouse-ext.jar</destFileName>
+                                    <overWrite>true</overWrite>
+                                </artifactItem>
+                            </artifactItems>
+                            <skip>${skip.plugin}</skip>
                         </configuration>
                     </execution>
                 </executions>

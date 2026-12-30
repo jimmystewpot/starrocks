@@ -782,6 +782,62 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: How long an online rewrite of a shared-data range-distribution table keeps retrying one partition's rewrite `INSERT` after it fails, before cancelling the whole job. An online rewrite — a range sort-key schema change, a range rollup, or a materialized view sort-key rewrite — rebuilds data one partition per alter-scheduler tick, so a compute node that restarts or crashes while one of those `INSERT` statements is in flight fails that partition. Within this window the job re-runs only the failed partition on a later tick and keeps every partition it has already rewritten; once the window is exhausted the job is cancelled and reports the last rewrite error. The window is spent only by that partition's own failed attempts, each charged for how long it ran plus one `alter_scheduler_interval_millisecond`, and the job is cancelled as soon as an attempt's charge reaches it. A partition always gets at least one retry, even when that single attempt already costs more than the whole window — otherwise a rewrite that legitimately runs longer than the window would be cancelled by its first transient failure. Time the partition spends waiting rather than failing — because no compute node is available to run the rewrite, or because a committed rewrite is waiting to publish — does not consume it, and neither does time the job spends on a different partition; such waits are bounded by `alter_table_timeout_second` instead. Set this item to a value larger than the time a compute node takes to become available again. Keep it well below `alter_table_timeout_second`, because compaction on the table is deferred for as long as the online rewrite runs. Set this item to `0` to cancel the job on the first failure.
 - Introduced in: v4.2.0
 
+### `enable_multi_warehouse`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Shared-data mode only. Whether to enable multi-warehouse support through the warehouse extension (`starrocks-warehouse-ext`). When `false`, StarRocks runs with the default single-warehouse behavior. When `true`, the FE registers multi-warehouse management, per-warehouse query queues, and persistence at startup, and fails fast if extension initialization fails. Changing this item requires restarting the FE.
+  - **Cluster-wide consistency**: Ensure all FEs (Leader, Followers, and Observers) in the cluster share the same `enable_multi_warehouse` setting before creating non-default warehouses or replaying multi-warehouse metadata.
+  - **Table-warehouse affinity persistence**: Per-table warehouse affinity (used as a routing hint for compaction and table-scoped background tasks) is persisted on FE metadata checkpoints rather than logged on every write via EditLog. After an FE leader failover between checkpoints, tables loaded since the last checkpoint revert to `default_warehouse` (or the configured `lake_compaction_warehouse` / `lake_background_warehouse`) until loaded again.
+  - **Rollback notes**: Booting an FE with `enable_multi_warehouse = false` against a metadata image that still contains persisted multi-warehouse metadata (non-default warehouses or per-table warehouse affinity entries) fails fast with an error instead of silently ignoring them. Before setting this item back to `false`, drop all non-default warehouses (`DROP WAREHOUSE`), trigger or wait for a metadata checkpoint so no non-default warehouse metadata block is written to the image, and then update `fe.conf` on all FEs and restart them.
+- Introduced in: -
+
+### `warehouse_background_fallback_policy`
+
+- Default: `PREFER_CONFIGURED`
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Controls how tableless background tasks (such as cluster-level statistics collection and background daemon resource checks not bound to a specific table) select a warehouse. Valid values (case-insensitive):
+  - `PIN_DEFAULT`: Always uses `default_warehouse`, ignoring `lake_background_warehouse`.
+  - `PREFER_CONFIGURED` (Default): Uses the warehouse specified by `lake_background_warehouse` (or `default_warehouse` if empty) when it exists, is `RUNNING`, and has at least one alive compute node; otherwise falls back to `default_warehouse` if usable, or floats to the first usable `RUNNING` warehouse ordered by warehouse ID.
+  - `STRICT`: Requires the warehouse specified by `lake_background_warehouse` (or `default_warehouse` if empty) and never floats to another warehouse. Fails with `ERR_UNKNOWN_WAREHOUSE` if the warehouse does not exist, or pauses resource acquisition (`ERR_WAREHOUSE_SUSPENDED` or `ERR_WAREHOUSE_UNAVAILABLE`) if it is suspended or has no alive compute nodes.
+  Unrecognized or empty values log a rate-limited warning and fall back to `PREFER_CONFIGURED`. Per-table background and compaction routing is not affected by this parameter.
+- Introduced in: -
+
+### `warehouse_orphan_worker_group_cleanup_mode`
+
+- Default: `LOG`
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Controls how `StarMgrMetaSyncer` on the Leader FE handles orphan StarMgr worker groups — worker groups in StarMgr other than the default worker group (`0`) that are not owned by any live FE warehouse — after they remain orphaned for at least `warehouse_orphan_worker_group_clean_delay_sec` seconds. Valid values (case-insensitive):
+  - `OFF`: Disables orphan worker-group checks and clears tracked first-seen timestamps.
+  - `LOG` (Default): Logs a warning with the orphan worker group ID and observed orphan age without deleting the worker group.
+  - `DELETE`: Deletes the orphan worker group from StarMgr and increments the `starmgr_meta_sync_worker_group_deletion_total` metric on success. In StarMgr, shard groups are owned by the service rather than by a worker group, so `deleteWorkerGroup` removes only the worker group and its worker membership directly (it does not reject based on shard groups and cannot delete table or shard data). Safety against premature deletion is enforced by FE protecting the default worker group (`0`) and all live FE warehouses, combined with `warehouse_orphan_worker_group_clean_delay_sec`.
+  Unrecognized values log a warning and take no action. Has no effect when `enable_multi_warehouse` is `false`.
+- Introduced in: -
+
+### `warehouse_orphan_worker_group_clean_delay_sec`
+
+- Default: 300
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Grace delay in seconds before `StarMgrMetaSyncer` on the Leader FE acts on an orphan StarMgr worker group (logging in `LOG` mode or deleting in `DELETE` mode). First-seen timestamps are tracked in Leader FE memory and reset on FE leader failover, restart, or when cleanup is disabled (`warehouse_orphan_worker_group_cleanup_mode` is `OFF` or `enable_multi_warehouse` is `false`). Negative values are treated as `0`.
+- Introduced in: -
+
+### `warehouse_compute_node_cache_ttl_ms`
+
+- Default: 1000
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: Shared-data multi-warehouse only (takes effect when `enable_multi_warehouse` is `true`). Time-to-live (TTL) in milliseconds for the per-worker-group cache of StarMgr worker (compute node) IDs in `MultiWarehouseComputeResourceProvider`. Caching reduces StarMgr RPC calls during query planning and resource availability checks, while FE node existence and `isAlive()` liveness filtering still run on every read so dead or shut-down compute nodes are excluded immediately. Cached entries for a dropped warehouse's worker groups are also explicitly invalidated on `DROP WAREHOUSE`. Setting this item to `0` or a negative value disables the cache so every lookup queries StarMgr directly.
+- Introduced in: -
+
 ## Data Lake
 
 ### `files_enable_insert_push_down_column_type`
