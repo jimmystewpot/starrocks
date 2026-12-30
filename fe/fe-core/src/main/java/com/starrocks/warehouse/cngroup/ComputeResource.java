@@ -36,6 +36,13 @@ public interface ComputeResource {
      */
     long getWorkerGroupId();
 
+    /**
+     * Whether this compute resource is scoped to a single statement and must not outlive it.
+     */
+    default boolean isStatementScoped() {
+        return false;
+    }
+
     /** Image v3 form. Only the registered implementations can be persisted. */
     default ComputeResourcePB toProto() {
         throw new IllegalStateException("compute resource " + getClass().getName() + " cannot be persisted");

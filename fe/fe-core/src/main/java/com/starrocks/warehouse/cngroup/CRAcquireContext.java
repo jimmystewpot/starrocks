@@ -16,6 +16,7 @@ package com.starrocks.warehouse.cngroup;
 
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReportException;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
@@ -25,6 +26,11 @@ import com.starrocks.warehouse.Warehouse;
  * {@code CRAcquireContext} is the context for acquiring ComputeResource from a warehouse.
  */
 public class CRAcquireContext {
+    public enum Intent {
+        DEFAULT,
+        READ_QUERY
+    }
+
     // The id of the warehouse which must be specified.
     private final long warehouseId;
 
@@ -34,24 +40,50 @@ public class CRAcquireContext {
     // The previous CNResource which is used to get the compute resource from the warehouse.
     private final ComputeResource prevComputeResource;
 
+    private final Intent intent;
+
+    private final ConnectContext connectContext;
+
     public CRAcquireContext(long warehouseId, CRAcquireStrategy strategy, ComputeResource prevComputeResource) {
+        this(warehouseId, strategy, prevComputeResource, Intent.DEFAULT, null);
+    }
+
+    public CRAcquireContext(long warehouseId, CRAcquireStrategy strategy, ComputeResource prevComputeResource,
+                            Intent intent, ConnectContext connectContext) {
         this.warehouseId = warehouseId;
         this.strategy = strategy;
         this.prevComputeResource = prevComputeResource;
+        this.intent = intent != null ? intent : Intent.DEFAULT;
+        this.connectContext = connectContext;
     }
 
     public CRAcquireContext(long warehouseId, ComputeResource prevComputeResource) {
-        this.warehouseId = warehouseId;
-        this.strategy = CRAcquireStrategy.fromString(GlobalVariable.getCngroupScheduleMode());
-        this.prevComputeResource = prevComputeResource;
+        this(warehouseId, prevComputeResource, Intent.DEFAULT, null);
     }
 
-    public static CRAcquireContext of(long warehouseId, CRAcquireStrategy cnGroupStrategy, ComputeResource prevComputeResource) {
+    public CRAcquireContext(long warehouseId, ComputeResource prevComputeResource,
+                            Intent intent, ConnectContext connectContext) {
+        this(warehouseId, CRAcquireStrategy.fromString(GlobalVariable.getCngroupScheduleMode()),
+                prevComputeResource, intent, connectContext);
+    }
+
+    public static CRAcquireContext of(long warehouseId, CRAcquireStrategy cnGroupStrategy,
+                                      ComputeResource prevComputeResource) {
         return new CRAcquireContext(warehouseId, cnGroupStrategy, prevComputeResource);
+    }
+
+    public static CRAcquireContext of(long warehouseId, CRAcquireStrategy strategy, ComputeResource prevComputeResource,
+                                      Intent intent, ConnectContext connectContext) {
+        return new CRAcquireContext(warehouseId, strategy, prevComputeResource, intent, connectContext);
     }
 
     public static CRAcquireContext of(long warehouseId, ComputeResource prevComputeResource) {
         return new CRAcquireContext(warehouseId, prevComputeResource);
+    }
+
+    public static CRAcquireContext of(long warehouseId, ComputeResource prevComputeResource,
+                                      Intent intent, ConnectContext connectContext) {
+        return new CRAcquireContext(warehouseId, prevComputeResource, intent, connectContext);
     }
 
     public static CRAcquireContext of(long warehouseId, CRAcquireStrategy cnGroupStrategy) {
@@ -84,12 +116,21 @@ public class CRAcquireContext {
         return prevComputeResource;
     }
 
+    public Intent getIntent() {
+        return intent;
+    }
+
+    public ConnectContext getConnectContext() {
+        return connectContext;
+    }
+
     @Override
     public String toString() {
         return "{" +
                 "warehouseId=" + warehouseId +
                 ", strategy=" + strategy +
                 ", prevComputeResource=" + prevComputeResource +
+                ", intent=" + intent +
                 '}';
     }
 }

@@ -30,6 +30,7 @@ import com.starrocks.persist.WarehouseInternalOpLog;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.warehouse.AlterWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.CreateWarehouseStmt;
 import com.starrocks.sql.ast.warehouse.DropWarehouseStmt;
@@ -186,6 +187,26 @@ public class WarehouseManager implements Writable {
         }
         CRAcquireContext acquireContext = CRAcquireContext.of(warehouseId, prev);
         return acquireComputeResource(acquireContext);
+    }
+
+    /**
+     * Acquire an available compute resource with explicit statement intent and owning ConnectContext.
+     */
+    public ComputeResource acquireComputeResource(long warehouseId, ComputeResource prevComputeResource,
+                                                  CRAcquireContext.Intent intent, ConnectContext connectContext) {
+        if (!RunMode.isSharedDataMode()) {
+            return WarehouseComputeResource.DEFAULT;
+        }
+        CRAcquireContext acquireContext =
+                CRAcquireContext.of(warehouseId, prevComputeResource, intent, connectContext);
+        return acquireComputeResource(acquireContext);
+    }
+
+    public boolean hasMultipleCNGroups(long warehouseId) {
+        return false;
+    }
+
+    public void releaseInFlightComputeResource(ConnectContext context) {
     }
 
     /**
